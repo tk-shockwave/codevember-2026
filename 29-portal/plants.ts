@@ -27,7 +27,7 @@ import {
 import { mulberry32 } from "../shared/engine/random";
 import type { QualityTier } from "../shared/engine/types";
 import type { Ground } from "./grime";
-import { flagJoint, type Room } from "./world";
+import { flagJoint, type Room, type RoomName } from "./world";
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
 
@@ -41,9 +41,13 @@ import { flagJoint, type Room } from "./world";
 // the vertex stage turns and places it and stirs it in the air, more the further it hangs from where it is held.
 
 // Fine detail (grass, ferns, small leaves and flowers) goes on its own layer: the main camera draws it, and the
-// portals' view cameras (layers 0 and STUB_LAYER only) leave it out, since a view drawn at 0.6× resolution shows little
-// of it. Anything whose absence a view would show (the trees beyond the walls, the birds against the sky) stays on 0.
+// portals' view cameras (layers 0 and STUB_LAYER only) leave it out, to bound recursive rendering costs.
+// Anything whose absence a view would show (the trees beyond the walls, the birds against the sky) stays on 0.
 export const DETAIL_LAYER = 14;
+// Simplified silhouettes shared by the water and portal cameras.
+export const VIEW_LAYER = 16;
+// Ground cover stays visible to the player even on Low.
+export const GROUND_LAYER = 17;
 
 // Set for the room on show.
 export const windAmount = uniform(0.3);
@@ -60,7 +64,7 @@ const UP = v3(0, 1, 0);
 
 // An ivy leaf: three pointed lobes over a heart-shaped base, cupped a little and its tip drooping, held at the stalk
 // (the origin) and pointing up its own y, facing +z.
-function ivyLeaf() {
+function ivyLeaf(close = false) {
   const outline = [
     [0, 0.06],
     [0.3, 0.02],
@@ -81,7 +85,20 @@ function ivyLeaf() {
     uvs.push(x + 0.5, y);
   }
   const index: number[] = [];
-  for (let i = 0; i < outline.length; i++) index.push(0, 1 + i, 1 + ((i + 1) % outline.length));
+  if (close) {
+    // A raised fold either side of the midrib and a curled outer margin.
+    for (const [x, y] of outline) {
+      const u = x * 0.65, v = 0.42 + (y - 0.42) * 0.65;
+      position.push(u, v, lift(u, v) + 0.053 - Math.abs(u) * 0.12);
+      uvs.push(u + 0.5, v);
+    }
+    position[2] += 0.065;
+  }
+  for (let i = 0; i < outline.length; i++) {
+    const a = 1 + i, b = 1 + ((i + 1) % outline.length), ring = close ? outline.length : 0;
+    index.push(0, a + ring, b + ring);
+    if (close) index.push(a + ring, a, b, a + ring, b, b + ring);
+  }
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
   g.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
@@ -118,7 +135,7 @@ function ovalLeaf(N = 4, width = 0.26) {
 
 // A fern (after Burrow's, after Spore's): fronds arching up and out from one crown, each a stalk with leaflets down both
 // sides, longest in the middle of the frond; the leaflets' toothed outline is cut in the shader.
-function fernShape(seed: number, FRONDS = 9, PAIRS = 12) {
+function fernShape(seed: number, FRONDS = 9, PAIRS = 12, close = false) {
   const position: number[] = [];
   const uvs: number[] = [];
   const index: number[] = [];
@@ -133,6 +150,18 @@ function fernShape(seed: number, FRONDS = 9, PAIRS = 12) {
         .clone()
         .multiplyScalar(s * reach)
         .add(v3(0, Math.sin(s * Math.PI * 0.75) * lift - s * s * 0.3, 0));
+    if (close) {
+      const side = v3().crossVectors(out, UP);
+      for (let k = 0; k <= PAIRS; k++) {
+        const s = k / PAIRS;
+        const p = at(s), w = 0.006 - 0.0045 * s, v = position.length / 3;
+        for (const sign of [-1, 1]) {
+          position.push(p.x + side.x * w * sign, p.y, p.z + side.z * w * sign);
+          uvs.push(0.22, 0.5);
+        }
+        if (k) index.push(v - 2, v - 1, v, v, v - 1, v + 1);
+      }
+    }
     for (let k = 0; k < PAIRS; k++) {
       const s = 0.14 + (k / (PAIRS - 1)) * 0.84;
       const p = at(s);
@@ -148,19 +177,19 @@ function fernShape(seed: number, FRONDS = 9, PAIRS = 12) {
           .crossVectors(dir, UP)
           .normalize()
           .multiplyScalar(width * 0.5);
-        const tip = p.clone().addScaledVector(dir, length);
-        const droop = UP.clone().multiplyScalar(-length * 0.08);
-        const v = position.length / 3;
-        for (const [q, u, w] of [
-          [p.clone().sub(across), 0, 0],
-          [p.clone().add(across), 0, 1],
-          [tip.clone().add(across).add(droop), 1, 1],
-          [tip.clone().sub(across).add(droop), 1, 0]
-        ] as [V3, number, number][]) {
-          position.push(q.x, q.y, q.z);
-          uvs.push(u, w);
+        const segments = close ? 3 : 1;
+        for (let j = 0; j <= segments; j++) {
+          const u = j / segments;
+          const c = p.clone().addScaledVector(dir, length * u);
+          c.y += length * u * ((close ? 0.34 * (1 - u) : 0) - 0.08);
+          const v = position.length / 3;
+          for (const sign of [-1, 1]) {
+            const q = c.clone().addScaledVector(across, sign);
+            position.push(q.x, q.y + (close ? sign * u * width * 0.18 : 0), q.z);
+            uvs.push(u, (sign + 1) / 2);
+          }
+          if (j) index.push(v - 2, v - 1, v + 1, v - 2, v + 1, v);
         }
-        index.push(v, v + 1, v + 2, v, v + 2, v + 3);
       }
     }
   }
@@ -177,11 +206,12 @@ function fernShape(seed: number, FRONDS = 9, PAIRS = 12) {
 // a few dead and straw-brown). Every blade's root is on the ground (y = 0), so a clump stands on what it is put on.
 // `oneSided`: every blade comes up from the back of the clump and leans out toward +z, as grass does at the foot of a
 // wall, growing out from it to the light (turned so +z points away from the wall, it stays clear of it).
-function tuftShape(seed: number, blades = 18, radius = 0.12, tall = 0.32, oneSided = false) {
+function tuftShape(seed: number, blades = 18, radius = 0.12, tall = 0.32, oneSided = false, segments = 2) {
   const rand = mulberry32(seed);
   const position: number[] = [];
   const uvs: number[] = [];
   const shade: number[] = [];
+  const index: number[] = [];
   for (let b = 0; b < blades; b++) {
     const out = Math.sqrt(rand());
     const d = out * radius;
@@ -211,24 +241,28 @@ function tuftShape(seed: number, blades = 18, radius = 0.12, tall = 0.32, oneSid
       const bow = lean * Math.pow(s, 1.7);
       return [x + Math.cos(way) * bow, h * (s - 0.18 * s * s * (lean / h)), z + Math.sin(way) * bow];
     };
-    const p0 = at(0);
-    const p1 = at(0.55);
-    const p2 = at(1);
-    const w1 = w * 0.8;
-    const L0 = [p0[0] - sx * w, p0[1], p0[2] - sz * w];
-    const R0 = [p0[0] + sx * w, p0[1], p0[2] + sz * w];
-    const L1 = [p1[0] - sx * w1, p1[1], p1[2] - sz * w1];
-    const R1 = [p1[0] + sx * w1, p1[1], p1[2] + sz * w1];
-    position.push(...L0, ...R0, ...R1, ...L0, ...R1, ...L1, ...L1, ...R1, ...p2);
-    uvs.push(0, 0, 1, 0, 1, 0.55, 0, 0, 1, 0.55, 0, 0.55, 0, 0.55, 1, 0.55, 0.5, 1);
     const r = rand();
     const tone = r < 0.72 ? r * 0.9 : r < 0.9 ? 0.72 + (r - 0.72) : 0.92 + (r - 0.9) * 0.8;
-    for (let k = 0; k < 9; k++) shade.push(tone);
+    for (let k = 0; k < segments; k++) {
+      const s = k / segments, width = w * (1 - s * s * 0.8);
+      const [px, py, pz] = at(s);
+      const v = position.length / 3;
+      position.push(px - sx * width, py, pz - sz * width, px + sx * width, py, pz + sz * width);
+      uvs.push(0, s, 1, s);
+      shade.push(tone, tone);
+      if (k) index.push(v - 2, v - 1, v + 1, v - 2, v + 1, v);
+    }
+    const tip = position.length / 3;
+    position.push(...at(1));
+    uvs.push(0.5, 1);
+    shade.push(tone);
+    index.push(tip - 2, tip - 1, tip);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
   g.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
   g.setAttribute("aShade", new THREE.Float32BufferAttribute(shade, 1));
+  g.setIndex(index);
   g.computeVertexNormals();
   return g;
 }
@@ -297,7 +331,69 @@ function instanced(shape: THREE.BufferGeometry, batch: Batch) {
   return g;
 }
 
-// ---- Stems ----------------------------------------------------------------------------------------------------------
+// Keep the three meshes allocated. Moving a plant between bands only
+// rewrites that slot and the one swapped in from the end of its old band.
+function plantLod(batch: Batch, meshes: THREE.InstancedBufferGeometry[], close: number, far: number) {
+  const bands = new Uint8Array(batch.count).fill(255);
+  const slots = new Uint32Array(batch.count);
+  const buffers = meshes.map(geometry => {
+    geometry.instanceCount = 0;
+    return {
+      geometry,
+      ids: new Uint32Array(batch.count),
+      attributes: ["iPos", "iQuat", "iTint"].map(name => geometry.getAttribute(name) as THREE.InstancedBufferAttribute),
+      first: batch.count,
+      last: -1
+    };
+  });
+  const source = [batch.pos, batch.quat, batch.tint];
+  const write = (band: number, slot: number, id: number) => {
+    const buffer = buffers[band];
+    buffer.ids[slot] = id;
+    slots[id] = slot;
+    buffer.first = Math.min(slot, buffer.first);
+    buffer.last = Math.max(slot, buffer.last);
+    const k = id * 4;
+    for (let j = 0; j < 3; j++) {
+      const a = source[j];
+      buffer.attributes[j].setXYZW(slot, a[k], a[k + 1], a[k + 2], a[k + 3]);
+    }
+  };
+  return (eye: V3) => {
+    for (let i = 0; i < batch.count; i++) {
+      const k = 4 * i;
+      const dx = batch.pos[k] - eye.x, dy = batch.pos[k + 1] - eye.y, dz = batch.pos[k + 2] - eye.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const old = bands[i], size = batch.pos[k + 3];
+      const inner = close + size * 0.65 + (old === 0 ? 0.28 : -0.28);
+      const outer = far + size + (old === 2 ? -0.5 : 0.5);
+      const band = d2 < inner * inner ? 0 : d2 < outer * outer ? 1 : 2;
+      if (band === old) continue;
+      if (old !== 255) {
+        const previous = buffers[old];
+        const end = --previous.geometry.instanceCount;
+        if (slots[i] !== end) write(old, slots[i], previous.ids[end]);
+      }
+      write(band, buffers[band].geometry.instanceCount++, i);
+      bands[i] = band;
+    }
+    for (const buffer of buffers) {
+      if (buffer.last < 0) continue;
+      for (const a of buffer.attributes) {
+        // A hidden layer may still have a pending upload. Coalesce it so
+        // moving around on Low never queues an unbounded list of ranges.
+        const pending = a.updateRanges[0];
+        const start = Math.min(buffer.first * 4, pending?.start ?? Infinity);
+        const end = Math.max((buffer.last + 1) * 4, pending ? pending.start + pending.count : 0);
+        a.clearUpdateRanges();
+        a.addUpdateRange(start, end - start);
+        a.needsUpdate = true;
+      }
+      buffer.first = batch.count;
+      buffer.last = -1;
+    }
+  };
+}
 
 // Every vine's stem as one mesh: a thin three-sided tube along each run of points, tapering, each vertex carrying how
 // freely it hangs so it sways with its leaves.
@@ -1446,12 +1542,93 @@ const PALETTES: Record<Room["name"], Palette> = {
 
 const BUILD = { hall, gallery, night, court };
 
+// Place roots on damp margins, leaving the mirror itself and the main
+// walking line clear. The baked wet map also follows the pipe layout.
+function waterside(g: Garden, r: Room, ground: Ground) {
+  const rand = g.rand;
+  const { min, max } = r.inside;
+  const samples = Math.round((r.name === "gallery" ? 1200 : 3400) * g.density);
+  for (let i = 0; i < samples; i++) {
+    const x = min.x + rand() * (max.x - min.x);
+    const z = min.z + rand() * (max.z - min.z);
+    const wet = ground.wetness(x, z);
+    if (wet < 0.055 || wet > 0.27 || Math.abs(x) < 1.05 || ground.height(x, z) > 0.01) continue;
+    const size = 0.35 + rand() * 0.6;
+    if (rand() < 0.34) g.fern(x, 0, z, size * 0.82);
+    else g.weed(x, 0, z, size * 0.24);
+    for (let j = 0; j < 4; j++) {
+      const px = x + (rand() - 0.5) * 0.52, pz = z + (rand() - 0.5) * 0.52;
+      if (ground.wetness(px, pz) < 0.3) g.tuft(px, 0, pz, size * (0.55 + rand()));
+    }
+  }
+  if (r.name === "hall") {
+    for (const side of [-1, 1]) {
+      g.spill(v3(side * 2.1, 5.06, -4.4), v3(side * 5.2, 5.06, -4.4), v3(0, 0, 1), 34, [0.55, 3.85], UP);
+      g.foot(v3(side * 1.8, 0, -7.9), v3(side * 8.6, 0, -7.9), v3(0, 0, 1), 100, 18);
+    }
+    g.foot(v3(2.2, 0, 0.6), v3(2.2, 0, 3), v3(-1, 0, 0), 65, 9);
+    g.spill(v3(2.8, 1.71, 2.5), v3(4, 1.71, 2.5), v3(0, 0, 1), 17, [0.2, 0.77], UP);
+    g.spill(v3(-6.2, 0.46, 4.2), v3(-3.6, 0.46, 4.2), v3(0, 0, 1), 17, [0.2, 0.44], UP);
+    g.spill(v3(2.2, 0.91, 3), v3(4.6, 0.91, 3), v3(0, 0, 1), 22, [0.28, 0.87], UP);
+    for (const x of [-4.35, 3.65]) g.climb(wall(2, -4.4, 1, [x, x + 0.7], [0, 3.55]), 6, 3.3);
+    g.foot(v3(2.2, 0, 3), v3(4.6, 0, 3), v3(0, 0, 1), 36, 6);
+    g.foot(v3(-6.2, 0, 4.2), v3(-3.6, 0, 4.2), v3(0, 0, 1), 42, 7);
+  } else if (r.name === "court") {
+    g.spill(v3(-3, 4.21, 3), v3(-1, 4.21, 3), v3(0, 0, 1), 30, [0.45, 3.4], UP);
+    g.spill(v3(-9, 0.61, 6), v3(-6, 0.61, 6), v3(0, 0, 1), 27, [0.18, 0.57], UP);
+    g.foot(v3(4, 0, 1.5), v3(7.5, 0, 1.5), v3(0, 0, 1), 85, 13);
+    g.spill(v3(4, 1.21, 1.5), v3(7.5, 1.21, 1.5), v3(0, 0, 1), 24, [0.3, 1.15], UP, 0.12);
+    g.foot(v3(-3, 0, 3), v3(-1, 0, 3), v3(0, 0, 1), 38, 5);
+  } else if (r.name === "gallery") {
+    g.spill(v3(-2.6, 3.53, -1.24), v3(-1.3, 3.53, -1.24), v3(0, 0, 1), 19, [0.45, 2.95], UP);
+    g.foot(v3(-2.5, 0, -1.3), v3(-1, 0, -1.3), v3(0, 0, 1), 42, 6);
+    g.foot(v3(1.5, 0, -1.3), v3(3.5, 0, -1.3), v3(0, 0, 1), 52, 8);
+    g.spill(v3(1.7, 3.53, -1.24), v3(3.6, 3.53, -1.24), v3(0, 0, 1), 16, [0.5, 2.4], UP, 0, true);
+    g.pot(2.8, 3.52, -1.45, 0.72, undefined, 4);
+  } else {
+    for (const side of [-1, 1]) {
+      g.spill(v3(-6.4, 7.76, side * 3.38), v3(6.4, 7.76, side * 3.38), v3(0, 0, -side), 47, [0.7, 3.7], UP);
+      g.foot(v3(-9, 0, side * 6.95), v3(9, 0, side * 6.95), v3(0, 0, -side), 138, 18);
+    }
+    for (const z of [-0.9, 0.9]) g.foot(v3(-1.6, 0, z), v3(1.6, 0, z), v3(0, 0, Math.sign(z)), 42, 6);
+  }
+}
+
+// Larger crowns against masonry with smaller grass and fern skirts. Leave
+// the centre of the aisle and the open water clear.
+const drifts: Record<RoomName, [number, number, number][]> = {
+  hall: [[-3.28, 3.25, 0.86], [2.88, 3.47, 0.9], [4.97, 1.1, 1.15], [-5.04, -1.18, 1.08],
+    [-3.35, -3.65, 1.25], [3.19, -3.95, 1.16], [7.56, -1.62, 1.3], [-7.91, 1.65, 1.35]],
+  gallery: [[-2.99, -0.86, 0.82], [3.88, -1.22, 0.9], [-6.02, 4, 0.9], [7.2, 4.63, 0.8], [8.9, -2.64, 1.1]],
+  night: [[-2.9, 3.25, 0.85], [2.9, -3.25, 0.9], [-6.92, -3.6, 1.15], [5.15, 3.05, 1.12],
+    [-1.9, -2.83, 0.84], [1.8, 2.82, 0.9], [9.72, 3.22, 1.28], [7.72, -6.2, 1.36]],
+  court: [[-3.61, 2.92, 1.24], [-1.46, 3.61, 0.96], [4.18, 2.03, 1.18], [7.98, 0.87, 1.3],
+    [-5.5, 4.42, 1.15], [-8.23, 6.55, 0.94], [7.83, 5.31, 1.18], [-4.1, -1.87, 1.3]]
+};
+
+function undergrowth(g: Garden, r: Room, ground: Ground) {
+  for (const [x, z, size] of drifts[r.name]) {
+    if (g.free(x, 0, z, 0.25) && ground.wetness(x, z) < 0.36) g.bush(x, 0, z, size);
+    for (let i = 0; i < 82 * g.density; i++) {
+      const theta = g.rand() * Math.PI * 2;
+      const distance = size * (0.35 + g.rand() * 1.18);
+      const px = x + Math.sin(theta) * distance, pz = z + Math.cos(theta) * distance;
+      if (Math.abs(px) < 1.06 || ground.wetness(px, pz) > 0.31) continue;
+      const scale = (1.52 - distance / size * 0.63) * (0.65 + g.rand() * 0.6);
+      if (i % 9 === 0) g.fern(px, 0, pz, scale * 0.75);
+      else g.tuft(px, 0, pz, scale * 1.18);
+    }
+  }
+}
+
 // One room's growth as meshes, in a group. `rubble` is the room's own stone. Counts are scaled by the tier the visit
 // started on (never rebuilt when Auto steps down).
 export function buildPlants(r: Room, materials: PlantMaterials, rubble: THREE.Material, tier: QualityTier, ground: Ground) {
   const density = tier === "low" ? 0.4 : tier === "medium" ? 0.75 : 1;
   const g = new Garden(r.name.length * 131 + 7, PALETTES[r.name], density, r, ground);
   BUILD[r.name](g, r);
+  waterside(g, r, ground);
+  undergrowth(g, r, ground);
   const group = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
   const shapes = {
@@ -1470,19 +1647,63 @@ export function buildPlants(r: Room, materials: PlantMaterials, rubble: THREE.Ma
     mesh.castShadow = shadow;
     mesh.receiveShadow = true;
     group.add(mesh);
+    return mesh;
   };
-  const batches: [Batch, THREE.BufferGeometry, THREE.Material, boolean, boolean][] = [
-    [g.ivy, shapes.ivy, materials.leaf, true, false],
-    [g.oval, shapes.oval, materials.leaf, true, false],
-    [g.fine, shapes.far, materials.leaf, false, true],
-    [g.far, shapes.far, materials.leaf, false, false],
-    [g.ferns, shapes.fern, materials.fern, false, true],
-    [g.tufts, shapes.tuft, materials.grass, false, true],
-    [g.wallTufts, shapes.wallTuft, materials.grass, false, true]
-  ];
-  for (const [batch, shape, material, shadow, detail] of batches) if (batch.count) add(instanced(shape, batch), material, shadow, detail);
+  const updates: ((eye: V3) => void)[] = [];
+  const close = tier === "high" ? 3.2 : tier === "medium" ? 2.65 : 2;
+  const far = tier === "high" ? 7 : tier === "medium" ? 5.5 : 4;
+  const levels = (batch: Batch, shapes: THREE.BufferGeometry[], material: THREE.Material, ground: boolean) => {
+    if (!batch.count) return;
+    const meshes = shapes.map(shape => {
+      const geometry = instanced(shape, batch);
+      const mesh = add(geometry, material, !ground);
+      mesh.layers.set(ground ? GROUND_LAYER : DETAIL_LAYER);
+      return geometry;
+    });
+    updates.push(plantLod(batch, meshes, close, far));
+  };
+
+  // Portal and mirror cameras see all the original transforms, independently
+  // of which side of a portal the player happens to be standing on.
+  for (const [batch, shape, width] of [
+    [g.ivy, shapes.ivy, 0.56],
+    [g.oval, shapes.oval, 0.32],
+    [g.far, shapes.far, 0.36]
+  ] as const) {
+    if (!batch.count) continue;
+    const simple = new THREE.BufferGeometry();
+    simple.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, width, 0.38, 0, 0, 1, -0.1, -width, 0.38, 0], 3));
+    simple.setAttribute("uv", new THREE.Float32BufferAttribute([0.5, 0, 0.5 + width, 0.38, 0.5, 1, 0.5 - width, 0.38], 2));
+    simple.setIndex([0, 1, 2, 0, 2, 3]);
+    simple.computeVertexNormals();
+    const proxy = add(instanced(simple, batch), materials.leaf, false);
+    proxy.layers.set(VIEW_LAYER);
+    if (batch === g.far) proxy.layers.enable(DETAIL_LAYER);
+    else {
+      const fine = batch === g.ivy ? ivyLeaf(true) : ovalLeaf(6);
+      levels(batch, [fine, shape, simple], materials.leaf, false);
+      fine.dispose();
+    }
+    simple.dispose();
+  }
+  if (g.fine.count) add(instanced(shapes.far, g.fine), materials.leaf, false, true);
+  const groundBatch = (batch: Batch, fine: THREE.BufferGeometry, mid: THREE.BufferGeometry, simple: THREE.BufferGeometry, material: THREE.Material) => {
+    levels(batch, [fine, mid, simple], material, true);
+    fine.dispose();
+    simple.dispose();
+  };
+  groundBatch(g.ferns, fernShape(5, 9, 12, true), shapes.fern, fernShape(5, 5, 6), materials.fern);
+  groundBatch(g.tufts, tuftShape(21, 23, 0.12, 0.32, false, 4), shapes.tuft, tuftShape(21, 7), materials.grass);
+  groundBatch(g.wallTufts, tuftShape(37, 21, 0.12, 0.36, true, 4), shapes.wallTuft, tuftShape(37, 7, 0.12, 0.36, true), materials.grass);
+  const lastEye = v3(Infinity, 0, 0);
+  const updateLod = (eye: V3) => {
+    if (lastEye.distanceToSquared(eye) < 0.16) return;
+    lastEye.copy(eye);
+    for (const update of updates) update(eye);
+  };
+  updateLod(v3(...r.start.feet).addScaledVector(UP, 1.62));
   Object.values(shapes).forEach((s) => s.dispose());
-  if (g.stems.index.length) add(g.stems.build(), materials.stem, true);
+  if (g.stems.index.length) add(g.stems.build(), materials.stem, true, true);
   if (g.farWood.parts.length) {
     const merged = mergeGeometries(g.farWood.parts);
     g.farWood.parts.forEach((p) => p.dispose());
@@ -1502,5 +1723,5 @@ export function buildPlants(r: Room, materials: PlantMaterials, rubble: THREE.Ma
     if (merged) add(merged, material, true);
   }
   const leaves = g.ivy.count + g.oval.count;
-  return { group, geometries, counts: { leaves, ferns: g.ferns.count, tufts: g.tufts.count + g.wallTufts.count } };
+  return { group, geometries, updateLod, counts: { leaves, ferns: g.ferns.count, tufts: g.tufts.count + g.wallTufts.count } };
 }

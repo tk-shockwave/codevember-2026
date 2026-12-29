@@ -344,7 +344,8 @@ export default function Stage({ day, onStep, children }: { day: CodevemberDay; o
   }, [error, advance]);
 
   // Full resolution again for a new day, or a tier chosen by hand.
-  const maxDpr = definition?.maxDpr;
+  const limit = definition?.maxDpr;
+  const maxDpr = typeof limit === "number" ? limit : limit?.[tier];
   useEffect(() => setDpr(Math.min(topDpr(), maxDpr ?? Infinity)), [choice, loaded?.id, maxDpr]);
 
   useEffect(() => {
@@ -400,7 +401,7 @@ export default function Stage({ day, onStep, children }: { day: CodevemberDay; o
           <SettingsProvider value={settings}>
             <GrabProvider value={registry}>
               <LookContext.Provider value={applyLook}>
-                <Post look={look} quality={tier} hasHaze={definition?.passes?.haze !== false} bounce={definition?.passes?.bounce !== false} halfBounce={definition?.passes?.halfBounce === true} overlay={definition?.passes?.overlay === true} veil={definition?.passes?.veil === true} veilScale={definition?.passes?.veilScale} veilBare={definition?.passes?.veilBare === true} depthOfField={definition?.passes?.depthOfField} sideBlur={definition?.passes?.sideBlur} chromatic={definition?.passes?.chromatic} rush={definition?.passes?.rush ?? definition?.explore === true} phase={phase} />
+                <Post look={look} quality={tier} hasHaze={definition?.passes?.haze !== false} bounce={definition?.passes?.bounce !== false} halfBounce={definition?.passes?.halfBounce === true} overlay={definition?.passes?.overlay === true} overlayScale={definition?.passes?.overlayScale} veil={definition?.passes?.veil === true} veilScale={definition?.passes?.veilScale} veilBare={definition?.passes?.veilBare === true} temporal={definition?.passes?.temporal} depthOfField={definition?.passes?.depthOfField} sideBlur={definition?.passes?.sideBlur} chromatic={definition?.passes?.chromatic} rush={definition?.passes?.rush ?? definition?.explore === true} phase={phase} />
                 <AdaptiveQuality
                   choice={choice}
                   floor={definition?.autoFloor}

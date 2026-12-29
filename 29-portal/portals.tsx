@@ -24,7 +24,10 @@ import {
   writeRim,
   type PortalUniforms
 } from "./look";
-import { CARRY_SCALE, extent, HALF, isOpen, local, makePortal, MAX_PORTALS, partnerOf, REACH, stepPortal, through, type Portal } from "./portal";
+import { setMirror, wakes, WATER_LAYER, type Reflections } from "./water";
+import { VIEW_LAYER } from "./plants";
+import type { Room } from "./world";
+import { CARRY_SCALE, extent, HALF, isOpen, makePortal, MAX_PORTALS, partnerOf, REACH, stepPortal, through, type Portal } from "./portal";
 
 // Every portal, their looks, and the views through them: each frame, through each of the few that matter most (open,
 // linked, in view, largest on screen), what its partner faces.
@@ -35,18 +38,16 @@ export const isLinked = (p: Portal) => isOpen(p) && isOpen(partner(p));
 
 // The main camera sees the portals in the engine's veil pass (VEIL_LAYER), laid over the finished frame, premultiplied,
 // after occlusion and bounce light: drawn in the scene pass, even their faint glow wrote over the normals those read, and
-// left a dark patch round each portal. The views through them are drawn with STUB_LAYER instead: there the same portals
-// show a view of their own, one level deeper (rendered first, from the view's own eye carried through them once more),
-// and past that only their swirl, so a pair facing each other shows two portals deep (a surface can't show the very view
-// being drawn into, and every level is a whole scene drawn again).
+// left a dark patch round each portal. Secondary cameras use the stubs, which
+// never read a texture being drawn. Stop at the recursion limit by omitting
+// linked surfaces, never by painting the unlinked effect over them.
 export const STUB_LAYER = 13;
-// How many views are drawn a frame, at what fraction of the screen's resolution, how many of the portals seen in the main
-// view show a level deeper, and how many portals light the room, by tier: every view is the whole room drawn again, which
-// a phone (on Low) can afford for one linked pair seen at a time, one level deep.
+// VIEWS determines resolution only. Every visible opening gets a camera.
+const tiny = new THREE.Vector2(4, 4);
 const BUDGET = {
-  high: { VIEWS: 4, VIEW_RES: 0.6, DEEP: 2, LIGHTS: 4 },
-  medium: { VIEWS: 3, VIEW_RES: 0.55, DEEP: 2, LIGHTS: 4 },
-  low: { VIEWS: 2, VIEW_RES: 0.5, DEEP: 1, LIGHTS: 2 }
+  high: { VIEWS: 4, PRIMARY: 1, VIEW_RES: 0.52, DEEP: 2, LIGHTS: 4 },
+  medium: { VIEWS: 3, PRIMARY: 0.82, VIEW_RES: 0.48, DEEP: 2, LIGHTS: 4 },
+  low: { VIEWS: 2, PRIMARY: 0.62, VIEW_RES: 0.42, DEEP: 1, LIGHTS: 2 }
 };
 // The views are drawn without the frame's bounce light and occlusion, so the room's sky fill is raised while they are,
 // to stand in for the light that bounce would have added.
@@ -54,13 +55,21 @@ const VIEW_FILL = 1.8;
 
 function makeTarget() {
   // `samples: 1` is single-sampled like 0, but keys the views' own render context: three shares one (and its render
-  // objects) between targets alike in count, format, type, samples, depth and stencil. Shared with the rooms' puddle
-  // cubes (half-float with depth too), the sky's pipeline for the views was built again the first time a pair linked.
+  // objects) between targets alike in count, format, type, samples, depth and stencil.
   const target = new THREE.RenderTarget(4, 4, { type: THREE.HalfFloatType, depthBuffer: true, samples: 1 });
   // Kept, so a portal can tell how far off what it shows is, and lay the room's air over it.
   target.depthTexture = new THREE.DepthTexture(4, 4);
   return target;
 }
+
+export function makeReflections(): Reflections {
+  return { floor: makeTarget(), basin: makeTarget() };
+}
+
+// Reflect both the world and the camera's local vertical axis. Two flips
+// preserve winding, and the floor shader undoes the vertical flip in UVs.
+const flipY = new THREE.Matrix4().makeScale(1, -1, 1);
+const up = new THREE.Vector3(0, 1, 0);
 
 // What a portal needs of the camera its view was drawn from, to turn depth back into distance.
 function setDepthRow(u: PortalUniforms, camera: THREE.PerspectiveCamera) {
@@ -87,8 +96,8 @@ function renderAlone(renderer: THREE.WebGPURenderer, target: THREE.RenderTarget,
     renderer.setMRT(null);
     renderer.setRenderTarget(target);
     renderer.setClearColor(0x000000, 1);
-    renderer.autoClear = false;
-    renderer.clear();
+    // Clear on attachment load, without submitting a separate clear pass.
+    renderer.autoClear = true;
     renderer.render(scene, camera);
   } finally {
     renderer.setRenderTarget(before, face, level);
@@ -140,10 +149,13 @@ function oblique(camera: THREE.PerspectiveCamera, normal: THREE.Vector3, point: 
 // the edges that read the view off to one side (Mercury's lip, the heat shimmer): its view is drawn only there. False when
 // the quad reaches behind the eye, where the whole frame is drawn.
 const cornerAt = new THREE.Vector4();
-const RECT_PAD = 0.1;
-function screenRect(p: Portal, viewProjection: THREE.Matrix4, out: THREE.Vector4) {
-  const hx = HALF.x * REACH * extent(p);
-  const hy = HALF.y * REACH * extent(p);
+
+function screenRect(p: Portal, viewProjection: THREE.Matrix4, out: THREE.Vector4, edge: number) {
+  // Only the aperture samples the camera. Mercury also samples along its chrome lip.
+  const reach = p.state !== "locked" || edge === 4 ? REACH : 1.65;
+  const pad = edge === 4 ? 0.105 : 0.028;
+  const hx = HALF.x * reach * extent(p);
+  const hy = HALF.y * reach * extent(p);
   let x0 = Infinity;
   let y0 = Infinity;
   let x1 = -Infinity;
@@ -162,22 +174,22 @@ function screenRect(p: Portal, viewProjection: THREE.Matrix4, out: THREE.Vector4
     y0 = Math.min(y0, v);
     y1 = Math.max(y1, v);
   }
-  x0 = Math.max(0, x0 - RECT_PAD);
-  y0 = Math.max(0, y0 - RECT_PAD);
-  x1 = Math.min(1, x1 + RECT_PAD);
-  y1 = Math.min(1, y1 + RECT_PAD);
+  x0 = Math.max(0, x0 - pad);
+  y0 = Math.max(0, y0 - pad);
+  x1 = Math.min(1, x1 + pad);
+  y1 = Math.min(1, y1 + pad);
   if (x1 <= x0 || y1 <= y0) return false;
   out.set(x0, y0, x1 - x0, y1 - y0);
   return true;
 }
 
-export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
+export function Portals({ edge, tier, reflections, room }: { edge: number; tier: QualityTier; reflections: Reflections; room: Room }) {
   const { gl, scene, camera } = useThree();
-  const { VIEWS, VIEW_RES, DEEP, LIGHTS } = BUDGET[tier];
+  const { VIEWS, PRIMARY, VIEW_RES, DEEP, LIGHTS } = BUDGET[tier];
   const parts = useMemo(() => {
     const rimTex = makeRimTexture();
-    const targets = Array.from({ length: VIEWS }, makeTarget);
-    const deep = Array.from({ length: DEEP }, makeTarget);
+    const targets = Array.from({ length: MAX_PORTALS }, makeTarget);
+    const deep = Array.from({ length: MAX_PORTALS }, makeTarget);
     // What a stub reads while it shows only its swirl: never a target being drawn into.
     const blank = makeTarget();
     const quad = new THREE.PlaneGeometry(1, 1);
@@ -205,14 +217,22 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
     virtual.matrixAutoUpdate = false;
     virtual.matrixWorldAutoUpdate = false;
     virtual.layers.set(0);
+    virtual.layers.enable(WATER_LAYER);
+    virtual.layers.enable(VIEW_LAYER);
     virtual.layers.enable(STUB_LAYER);
+    virtual.userData.portalView = true;
     const virtual2 = virtual.clone();
     virtual2.matrixAutoUpdate = false;
     virtual2.matrixWorldAutoUpdate = false;
-    return { rimTex, targets, deep, blank, quad, each, lights, ghost, ghostU, virtual, virtual2, fills: [] as THREE.HemisphereLight[], warmed: 0 };
+    virtual2.layers.disable(STUB_LAYER);
+    const mirror = virtual.clone();
+    mirror.layers.disable(WATER_LAYER);
+    return { mirror, rimTex, targets, deep, blank, quad, each, lights, ghost, ghostU, virtual, virtual2, fills: [] as THREE.HemisphereLight[], warmed: 0 };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- built once, at the tier the visit started on.
   }, []);
   useDispose(
+    reflections.floor,
+    reflections.basin,
     parts.rimTex,
     parts.quad,
     ...parts.targets,
@@ -247,7 +267,19 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
   const tmp = useMemo(
     () => ({
       size: new THREE.Vector2(),
+      primarySize: new THREE.Vector2(),
       viewSize: new THREE.Vector2(),
+      smallSize: new THREE.Vector2(),
+      mirrorSize: new THREE.Vector2(),
+      surface: new THREE.Box3(),
+      lastView: new THREE.Matrix4(),
+      lastProjection: new THREE.Matrix4(),
+      lastSize: new THREE.Vector2(),
+      lastRoom: null as Room | null,
+      lastEdge: -1,
+      lastTier: "",
+      lastLinks: -1,
+      refreshed: -Infinity,
       frustum: new THREE.Frustum(),
       sphere: new THREE.Sphere(),
       project: new THREE.Matrix4(),
@@ -255,10 +287,9 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
       eye2: new THREE.Vector3(),
       at: new THREE.Vector3(),
       deeper: [] as Portal[],
-      map: new THREE.Matrix4(),
       eye: new THREE.Vector3(),
       screen: new THREE.Vector3(),
-      order: [] as { p: Portal; weight: number }[],
+      order: [] as { p: Portal; weight: number; seen: boolean }[],
       rect: new THREE.Vector4(),
       viewProjection: new THREE.Matrix4()
     }),
@@ -270,7 +301,8 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
     const t = state.clock.elapsedTime;
     clock.value = t;
     for (const p of portals) {
-      if (isOpen(p)) stepPortal(p, dt, t, aim.carry);
+      if (!isOpen(p)) continue;
+      stepPortal(p, dt, t, aim.carry);
       writeRim(parts.rimTex, p.index, p.rim);
       writeBlobs(parts.each[p.index].u, p);
       writeBlobs(parts.each[p.index].su, p);
@@ -278,10 +310,24 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
     // Behind the loader, everything a portal can draw is drawn once, so nothing compiles the first time one opens or
     // links: every portal (main and stub) shown, and a view rendered into each target through the stubs. The engine
     // unhides hidden things for its warm frames, but this frame runs after it and would hide them again.
-    const warming = scenePhase.current === "warm";
+    // After the pipelines are built, Auto should measure a real frame, not
+    // all four rooms and every portal at once.
+    const warming = scenePhase.current === "warm" && parts.warmed < 3;
     camera.getWorldPosition(tmp.eye);
     gl.getDrawingBufferSize(tmp.size);
-    tmp.viewSize.set(Math.max(4, Math.round(tmp.size.x * VIEW_RES)), Math.max(4, Math.round(tmp.size.y * VIEW_RES)));
+    // Spend the pixels on the highest-ranked view. Fixed slots prevent reallocations
+    // when two portals trade places. Bound memory on wide and Retina displays.
+    const scale = Math.min(1, Math.sqrt(4_000_000 / Math.max(1, tmp.size.x * tmp.size.y)));
+    const sizeFor = (target: THREE.RenderTarget) => {
+      if (target === parts.blank) return tiny;
+      if (target === reflections.floor || target === reflections.basin) return tmp.mirrorSize;
+      if (target === parts.targets[0]) return tmp.primarySize;
+      return parts.targets.indexOf(target) >= VIEWS || parts.deep.indexOf(target) >= DEEP ? tmp.smallSize : tmp.viewSize;
+    };
+    tmp.smallSize.copy(tmp.size).multiplyScalar(scale * VIEW_RES * 0.45).round().max(tiny);
+    tmp.mirrorSize.copy(tmp.size).multiplyScalar(scale * (tier === "high" ? 0.65 : tier === "medium" ? 0.5 : 0.36)).round().max(tiny);
+    tmp.primarySize.copy(tmp.size).multiplyScalar(scale * PRIMARY).round().max(tiny);
+    tmp.viewSize.copy(tmp.size).multiplyScalar(scale * VIEW_RES).round().max(tiny);
     tmp.project.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     tmp.frustum.setFromProjectionMatrix(tmp.project, camera.coordinateSystem);
 
@@ -297,6 +343,7 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
         m.scale.set(HALF.x * 2 * REACH * s, HALF.y * 2 * REACH * s, 1);
       }
       e.u.scale.value = e.su.scale.value = s;
+      e.u.fitted.value = e.su.fitted.value = p.state === "locked" ? 1 : 0;
       e.u.energy.value = e.su.energy.value = p.energy;
       e.u.linked.value = 0;
       e.su.linked.value = 0;
@@ -306,11 +353,21 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
       if (!open || warming) return;
       tmp.sphere.set(p.pos, HALF.y * REACH * s);
       const d = tmp.eye.distanceTo(p.pos);
-      const seen = tmp.frustum.intersectsSphere(tmp.sphere) && tmp.eye.clone().sub(p.pos).dot(p.normal) > -0.05;
+      const seen = tmp.frustum.intersectsSphere(tmp.sphere) && tmp.at.copy(tmp.eye).sub(p.pos).dot(p.normal) > 0;
+      if (isLinked(p)) {
+        e.mainMesh.visible = false;
+        e.stubMesh.visible = false;
+      }
       // Nearer and bigger first, the one in hand above all.
-      tmp.order.push({ p, weight: (seen ? 1 : 0.001) * (s / Math.max(d, 0.5)) * (p.state === "carried" ? 4 : 1) });
+      tmp.order.push({ p, seen, weight: (seen ? 1 : 0.001) * (s / Math.max(d, 0.5)) * (p.state === "carried" ? 4 : 1) });
     });
     tmp.order.sort((a, b) => b.weight - a.weight);
+
+    for (const wake of wakes) wake.value.z = Math.min(1, wake.value.z + dt * 1.6);
+    for (let i = 0; i < 2; i++) {
+      const p = tmp.order[i]?.p;
+      setMirror(i, p, p && parts.each[p.index].u.deep.value);
+    }
 
     // The few lights go to the portals that count most.
     parts.lights.forEach((light, k) => {
@@ -335,15 +392,18 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
       parts.ghostU.colour.value.copy(parts.each[g.portal].u.hot.value);
       parts.ghostU.row.value = g.portal;
       parts.ghostU.scale.value = g.size;
-      writeBlobs(parts.ghostU as any, portals[g.portal]);
+      writeBlobs(parts.ghostU, portals[g.portal]);
     }
 
     const cam = camera as THREE.PerspectiveCamera;
+    for (const view of [parts.virtual, parts.virtual2, parts.mirror]) view.coordinateSystem = cam.coordinateSystem;
     const renderer = gl as unknown as THREE.WebGPURenderer;
     if (parts.fills.length === 0) scene.traverse((o) => (o as THREE.HemisphereLight).isHemisphereLight && parts.fills.push(o as THREE.HemisphereLight));
     // A view is drawn only over the part of the screen its portal covers (`rect`, as screenUV), else the whole target.
+    let updated = false;
     const draw = (target: THREE.RenderTarget, v: THREE.Camera, rect: THREE.Vector4 | null = null) => {
-      if (target.width !== tmp.viewSize.x || target.height !== tmp.viewSize.y) target.setSize(tmp.viewSize.x, tmp.viewSize.y);
+      const size = sizeFor(target);
+      if (target.width !== size.x || target.height !== size.y) target.setSize(size.x, size.y);
       target.scissorTest = !!rect;
       if (rect) {
         const x = Math.floor(rect.x * target.width);
@@ -351,9 +411,15 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
         target.scissor.set(x, y, Math.ceil((rect.x + rect.z) * target.width) - x, Math.ceil((rect.y + rect.w) * target.height) - y);
       }
       for (const fill of parts.fills) fill.intensity *= VIEW_FILL;
+      // The scene is unchanged between views. Only these portal quads can
+      // become visible after the first draw, so update their matrices below.
+      const auto = scene.matrixWorldAutoUpdate;
+      if (updated) scene.matrixWorldAutoUpdate = false;
       try {
         renderAlone(renderer, target, scene, v);
+        updated = true;
       } finally {
+        scene.matrixWorldAutoUpdate = auto;
         for (const fill of parts.fills) fill.intensity /= VIEW_FILL;
       }
     };
@@ -362,14 +428,14 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
       parts.virtual.matrixWorldInverse.copy(cam.matrixWorldInverse);
       parts.virtual.projectionMatrix.copy(cam.projectionMatrix);
       parts.virtual.projectionMatrixInverse.copy(cam.projectionMatrixInverse);
-      // One view a frame, round the targets in turn: they share one format, so a single draw asks for every pipeline any
-      // of them needs, and each gets its textures at their size. Drawing all seven every warm frame (a whole scene each,
-      // nothing culled) made every load frame several times slower. The stubs show a view (never the one being drawn).
+      // All view targets share a format. One draw warms their pipelines.
       const all = [...parts.targets, parts.blank, ...parts.deep];
       // First every target cleared at its size, so each has its textures before any material reads it: a material bound
       // to a target not yet made gets a stand-in texture of another kind, a different binding layout, and so a second
       // pipeline once the real one exists (the stubs' did, the first time a pair linked).
-      if (parts.warmed === 0) for (const t of all) clearTarget(renderer, t, tmp.viewSize);
+      if (parts.warmed === 0) {
+        for (const t of [...all, reflections.floor, reflections.basin]) clearTarget(renderer, t, sizeFor(t));
+      }
       const target = all[parts.warmed++ % all.length];
       const read = target === parts.deep[0] ? parts.blank : parts.deep[0];
       parts.each.forEach((e) => {
@@ -402,83 +468,123 @@ export function Portals({ edge, tier }: { edge: number; tier: QualityTier }) {
         e.su.linked.value = 0;
       });
       parts.each.forEach((e, i) => {
-        e.main.setView(parts.targets[i % VIEWS]);
+        e.main.setView(parts.targets[i]);
         e.u.linked.value = 1;
       });
       return;
     }
 
-    // The views: through the most important linked portals in sight.
-    let used = 0;
-    for (const { p, weight } of tmp.order) {
-      if (used >= VIEWS || weight < 0.01) break;
-      const other = partner(p);
-      if (!isOpen(other)) continue;
-      const target = parts.targets[used];
-      if (target.width !== tmp.viewSize.x || target.height !== tmp.viewSize.y) target.setSize(tmp.viewSize.x, tmp.viewSize.y);
-      through(p, other, tmp.map).multiply(cam.matrixWorld);
-      const v = parts.virtual;
-      v.matrixWorld.copy(tmp.map);
-      v.matrixWorldInverse.copy(tmp.map).invert();
-      v.projectionMatrix.copy(cam.projectionMatrix);
-      if (!oblique(v, other.normal, other.pos)) continue;
-      // Through the most important view, the portals it sees show a view of their own, a level deeper.
-      if (used === 0) {
-        v.getWorldPosition(tmp.eye2);
-        tmp.project.multiplyMatrices(cam.projectionMatrix, v.matrixWorldInverse);
-        tmp.frustum2.setFromProjectionMatrix(tmp.project, cam.coordinateSystem);
-        tmp.deeper.length = 0;
-        for (const q of portals) {
-          if (q === other || !isLinked(q) || q.state !== "locked") continue;
-          // Beyond the exit (nothing nearer is drawn), facing the view's eye, and in its sight.
-          local(other, q.pos, tmp.at);
-          if (tmp.at.z < 0.05 || tmp.at.copy(tmp.eye2).sub(q.pos).dot(q.normal) < 0.05) continue;
-          tmp.sphere.set(q.pos, HALF.y * REACH * extent(q));
-          if (tmp.frustum2.intersectsSphere(tmp.sphere)) tmp.deeper.push(q);
-        }
-        tmp.deeper.sort((a, b) => a.pos.distanceToSquared(tmp.eye2) - b.pos.distanceToSquared(tmp.eye2));
-        tmp.deeper.length = Math.min(tmp.deeper.length, DEEP);
-        const v2 = parts.virtual2;
-        tmp.viewProjection.multiplyMatrices(v.projectionMatrix, v.matrixWorldInverse);
-        let k = 0;
-        for (const q of tmp.deeper) {
-          const qo = partner(q);
-          through(q, qo, v2.matrixWorld).multiply(v.matrixWorld);
-          v2.matrixWorldInverse.copy(v2.matrixWorld).invert();
-          v2.projectionMatrix.copy(cam.projectionMatrix);
-          if (!oblique(v2, qo.normal, qo.pos)) continue;
-          const rect = screenRect(q, tmp.viewProjection, tmp.rect) ? tmp.rect : null;
-          const exit = parts.each[qo.index].stubMesh;
-          const shown = exit.visible;
-          exit.visible = false;
-          draw(parts.deep[k], v2, rect);
-          exit.visible = shown;
-          setDepthRow(parts.each[q.index].su, v2);
-          tmp.deeper[k++] = q;
-        }
-        // Only once every deeper view is drawn, so none of them shows another (the third level is the swirl).
-        for (let j = 0; j < k; j++) {
-          const e = parts.each[tmp.deeper[j].index];
-          e.stub.setView(parts.deep[j]);
-          e.su.linked.value = 1;
-        }
+    // When the eye and links are still, only the slow foliage and light in
+    // these textures change. The rim, water ripples and particles stay live.
+    let links = 0;
+    let moving = false;
+    for (const { p } of tmp.order) {
+      links |= 1 << p.index;
+      if (p.state !== "locked" || Math.abs(p.sizeGoal - p.size) > 0.0001 || Math.abs(p.scale - 1) > 0.001) moving = true;
+    }
+    const refresh = moving || t - tmp.refreshed >= (links ? 1 / 24 : 1 / 10) ||
+      tmp.lastRoom !== room || tmp.lastLinks !== links || tmp.lastEdge !== edge || tmp.lastTier !== tier ||
+      !tmp.lastSize.equals(tmp.size) || !tmp.lastView.equals(cam.matrixWorld) || !tmp.lastProjection.equals(cam.projectionMatrix);
+    if (refresh) {
+      tmp.refreshed = moving ? -Infinity : t;
+      tmp.lastRoom = room;
+      tmp.lastEdge = edge;
+      tmp.lastTier = tier;
+      tmp.lastLinks = links;
+      tmp.lastSize.copy(tmp.size);
+      tmp.lastView.copy(cam.matrixWorld);
+      tmp.lastProjection.copy(cam.projectionMatrix);
+    }
+
+    // Both mirror and recursion passes borrow the same scratch targets. Draw
+    // all their views before binding any of them to visible stubs.
+    const withStubs = (eye: THREE.PerspectiveCamera, limit: number, render: () => void, exit?: Portal) => {
+      tmp.eye2.setFromMatrixPosition(eye.matrixWorld);
+      tmp.viewProjection.multiplyMatrices(eye.projectionMatrix, eye.matrixWorldInverse);
+      tmp.frustum2.setFromProjectionMatrix(tmp.viewProjection, cam.coordinateSystem);
+      tmp.deeper.length = 0;
+      for (const { p } of tmp.order) {
+        if (p === exit || !isLinked(p) || tmp.at.copy(tmp.eye2).sub(p.pos).dot(p.normal) <= 0) continue;
+        tmp.sphere.set(p.pos, HALF.y * REACH * extent(p));
+        if (tmp.frustum2.intersectsSphere(tmp.sphere)) tmp.deeper.push(p);
       }
-      tmp.viewProjection.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-      const rect = screenRect(p, tmp.viewProjection, tmp.rect) ? tmp.rect : null;
-      const hidden = parts.each[other.index].stubMesh;
-      const was = hidden.visible;
-      hidden.visible = false;
-      draw(target, v, rect);
-      hidden.visible = was;
-      setDepthRow(parts.each[p.index].u, v);
-      parts.each[p.index].main.setView(target);
-      parts.each[p.index].u.linked.value = 1;
-      // The other views see swirls in their portals: the deeper views were drawn for the first view's eye alone.
-      if (used === 0)
-        for (const e of parts.each) {
+      tmp.deeper.sort((a, b) => a.pos.distanceToSquared(tmp.eye2) - b.pos.distanceToSquared(tmp.eye2));
+      const v = parts.virtual2;
+      let used = 0;
+      for (const p of tmp.deeper) {
+        if (used === limit) break;
+        const other = partner(p);
+        through(p, other, v.matrixWorld).multiply(eye.matrixWorld);
+        v.matrixWorldInverse.copy(v.matrixWorld).invert();
+        v.projectionMatrix.copy(cam.projectionMatrix);
+        if (!oblique(v, other.normal, other.pos)) continue;
+        const rect = screenRect(p, tmp.viewProjection, tmp.rect, edge) ? tmp.rect : null;
+        draw(parts.deep[used], v, rect);
+        const e = parts.each[p.index];
+        setDepthRow(e.su, v);
+        tmp.screen.copy(p.pos).applyMatrix4(tmp.viewProjection);
+        e.su.centre.value.set(tmp.screen.x * 0.5 + 0.5, 0.5 - tmp.screen.y * 0.5);
+        tmp.deeper[used++] = p;
+      }
+      for (let i = 0; i < used; i++) {
+        const e = parts.each[tmp.deeper[i].index];
+        e.stub.setView(parts.deep[i]);
+        e.su.linked.value = 1;
+        e.stubMesh.updateMatrixWorld();
+        e.stubMesh.visible = true;
+      }
+      try {
+        render();
+      } finally {
+        for (let i = 0; i < used; i++) {
+          const e = parts.each[tmp.deeper[i].index];
+          e.stubMesh.visible = false;
           e.stub.setView(parts.blank);
           e.su.linked.value = 0;
         }
+      }
+    };
+
+    // One reflected camera per visible horizontal water plane. Clip away
+    // geometry below the surface. The portal views inside the reflection must
+    // also start at this reflected eye to agree at shallow angles.
+    if (refresh) for (const box of room.boxes) {
+      if (box.kind !== "floor" && box.kind !== "water") continue;
+      const y = box.max.y;
+      tmp.surface.set(box.min, box.max);
+      tmp.surface.min.y = y;
+      if (tmp.eye.y <= y || !tmp.frustum.intersectsBox(tmp.surface)) continue;
+      const mirror = parts.mirror;
+      mirror.matrixWorld.copy(flipY).multiply(cam.matrixWorld).multiply(flipY);
+      mirror.matrixWorld.elements[13] += 2 * y;
+      mirror.matrixWorldInverse.copy(mirror.matrixWorld).invert();
+      mirror.projectionMatrix.copy(cam.projectionMatrix);
+      if (!oblique(mirror, up, tmp.at.set(0, y, 0))) continue;
+      const map = box.kind === "floor" ? reflections.floor : reflections.basin;
+      withStubs(mirror, MAX_PORTALS, () => draw(map, mirror));
+    }
+
+    // Ranking only assigns pixel budgets. Distance never disables a link.
+    let used = 0;
+    for (const { p, seen } of tmp.order) {
+      if (!seen || !isLinked(p)) continue;
+      const other = partner(p);
+      const target = parts.targets[used];
+      const v = parts.virtual;
+      through(p, other, v.matrixWorld).multiply(cam.matrixWorld);
+      v.matrixWorldInverse.copy(v.matrixWorld).invert();
+      v.projectionMatrix.copy(cam.projectionMatrix);
+      if (!oblique(v, other.normal, other.pos)) continue;
+      const render = () => draw(target, v, screenRect(p, tmp.project, tmp.rect, edge) ? tmp.rect : null);
+      if (refresh) {
+        if (used === 0) withStubs(v, DEEP, render, other);
+        else render();
+      }
+      const e = parts.each[p.index];
+      setDepthRow(e.u, v);
+      e.main.setView(target);
+      e.u.linked.value = 1;
+      e.mainMesh.visible = true;
       used++;
     }
   }, 0.9);

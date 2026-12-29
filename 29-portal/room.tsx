@@ -14,6 +14,9 @@ import {
   exp,
   float,
   floor,
+  Fn,
+  If,
+  screenUV,
   fract,
   hash,
   length,
@@ -43,9 +46,10 @@ import { scenePhase, useQuality } from "../shared/engine/quality";
 import type { QualityTier } from "../shared/engine/types";
 import { loadRetried, suspendRetried } from "../shared/engine/retry";
 import { buildBirds } from "./birds";
+import { reflectedRims, wakes, WATER_LAYER, type Reflections } from "./water";
 import { bakeGround, puddles, type Ground } from "./grime";
 import { isTouch } from "./touch";
-import { buildPlants, DETAIL_LAYER, plantMaterials, sunColour, sunDirection, throughLeaf, windAmount } from "./plants";
+import { buildPlants, DETAIL_LAYER, GROUND_LAYER, VIEW_LAYER, plantMaterials, sunColour, sunDirection, throughLeaf, windAmount } from "./plants";
 import { buildPipes } from "./pipes";
 import { brickPier, lantern, plainBox, seenFaces, stoneBox } from "./shapes";
 import { FLAG_ROW, ROOMS, type Box, type Kind, type Room, type RoomName } from "./world";
@@ -153,11 +157,14 @@ const blotches = (() => {
       return a + (b - a) * sw;
     };
   };
-  // Two independent noises (red and green), each four octaves.
-  const octaves = [0, 1].map((k) => [4, 8, 16, 32].map((c, o) => lattice(c, 9301 + k * 131 + o * 17)));
+  // Keep the original red and green for the building. Blue and alpha hold
+  // much larger sets of independent patches for the long pipe runs.
+  const octaves = [4, 4, 29, 43].map((base, k) =>
+    [1, 2, 4, 8].map((scale, o) => lattice(Math.min(256, base * scale), 9301 + k * 131 + o * 17))
+  );
   for (let j = 0; j < N; j++)
     for (let i = 0; i < N; i++) {
-      for (let k = 0; k < 2; k++) {
+      for (let k = 0; k < octaves.length; k++) {
         let sum = 0;
         let weight = 0;
         octaves[k].forEach((f, o) => {
@@ -167,7 +174,6 @@ const blotches = (() => {
         });
         data[(j * N + i) * 4 + k] = Math.round((sum / weight) * 255);
       }
-      data[(j * N + i) * 4 + 3] = 255;
     }
   const t = new THREE.DataTexture(data, N, N, THREE.RGBAFormat);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -271,10 +277,7 @@ function weathered(r: Room, tex: Textures, ground: Ground, colour: any, roughnes
   const dark = float(1).sub(stains.mul(0.32).add(corner).add(footMoss.mul(0.2)).mul(w.damp)) as any;
   const dirt = vec3(...w.dirt).mul(fine.mul(0.5).add(0.75)) as any;
   const soil = vec3(0.1, 0.075, 0.05).mul(fine.mul(0.5).add(0.75)) as any;
-  // Standing water: a damp darkened rim where the map is wet, a puddle where it is deep, mirror-smooth and reflecting the
-  // room (a cube captured at load, box-projected onto the room so the walls and lamps sit where they should), stirred by
-  // drops falling into it. The mirror is the cube; the lights' own highlight is kept at roughness 0.1, since at 0.015 the
-  // hall's low sun glinting in a puddle overflowed the half-float frame and the bloom spread it over the whole screen.
+  // Keep highlights at roughness 0.1 or above to avoid half-float bloom overflow.
   const wetness = map.a as any;
   const damp = level.mul(smoothstep(0.06, 0.4, wetness.add(fine.sub(0.5).mul(0.12)))) as any;
   let puddle: any = float(0);
@@ -282,69 +285,12 @@ function weathered(r: Room, tex: Textures, ground: Ground, colour: any, roughnes
   let flat: any = null;
   const pool = ground.reflection;
   if (pool) {
-    puddle = level.mul(smoothstep(0.3, 0.4, wetness.add(ragged.sub(0.5).mul(0.2)).add(fine.sub(0.5).mul(0.05))));
-    // Rings spreading from where drops land: each a short wave travelling out, fading as it goes.
-    const ring = (c: any, t: any) => {
-      const off = p.xz.sub(c) as any;
-      const d = length(off) as any;
-      const w = d.sub(t.mul(0.34)) as any;
-      const amp = sin(w.mul(75))
-        .mul(exp(abs(w).mul(-28)))
-        .mul(float(1).sub(t).mul(float(1).sub(t))) as any;
-      return off.div(d.max(0.001)).mul(amp) as any;
-    };
-    let slope: any = vec2(0);
-    pool.ripples.forEach((q, i) => {
-      slope = slope.add(ring(vec2(q.x, q.z), fract(time.div(1.7 + (i % 5) * 0.47).add(i * 0.37))));
-    });
-    if (pool.rain) {
-      const cell = floor(p.xz.mul(2.4)) as any;
-      const h = hash(cell.x.mul(57).add(cell.y.mul(113))) as any;
-      const centre = cell.add(vec2(h.mul(0.5).add(0.25), fract(h.mul(13.7)).mul(0.5).add(0.25))).div(2.4) as any;
-      slope = slope.add(ring(centre, fract(time.mul(0.85).add(h.mul(7)))).mul(pool.rain(p.x, p.z)));
-    }
-    const N = normalize(vec3(slope.x.mul(-0.5), 1, slope.y.mul(-0.5))) as any;
-    const V = normalize(p.sub(cameraPosition)) as any;
-    const R = reflect(V, N).add(vec3(1e-5, 1e-5, 1e-5)) as any;
-    // The reflected ray traced to the room's box: the wall it meets (its own scan, lit by a rough tint, brighter higher
-    // up), the sky where it leaves through an opening or over the walls, and every lamp it passes close to.
-    const far = max(vec3(pool.max.x, pool.max.y, pool.max.z).sub(p).div(R), vec3(pool.min.x, pool.min.y, pool.min.z).sub(p).div(R)) as any;
-    const t = min(min(far.x, far.y), far.z) as any;
-    const hit = p.add(R.mul(t)) as any;
-    const onX = step(far.x, t.add(1e-4)) as any;
-    const onY = step(far.y, t.add(1e-4)).mul(float(1).sub(onX)) as any;
-    const face = select(onX.greaterThan(0.5), hit.zy, select(onY.greaterThan(0.5), hit.xz, hit.xy)) as any;
-    const height = pool.max.y - pool.min.y;
-    let env: any = texture(pool.wall, face.mul(pool.scale))
-      .rgb.mul(vec3(...pool.tint))
-      .mul(smoothstep(-0.5, height, hit.y).mul(0.6).add(0.55));
-    const sky = mix(skyLow, skyHigh, smoothstep(0, 0.7, R.y)).mul(skyGlow.mul(0.5).add(0.5)) as any;
-    let open: any = step(pool.wallTop, hit.y);
-    for (const o of r.openings) {
-      const [ua, va] = ([0, 1, 2] as const).filter((x) => x !== o.axis);
-      const at = (v: any, k: number) => (k === 0 ? v.x : k === 1 ? v.y : v.z) as any;
-      const inside = step(o.u[0], at(hit, ua))
-        .mul(step(at(hit, ua), o.u[1]))
-        .mul(step(o.v[0], at(hit, va)))
-        .mul(step(at(hit, va), o.v[1]))
-        .mul(float(1).sub(smoothstep(0.03, 0.12, abs(at(hit, o.axis).sub(o.at))))) as any;
-      open = max(open, inside);
-    }
-    env = mix(env, sky, open.clamp(0, 1));
-    for (const l of pool.lamps) {
-      const to = vec3(l.at.x, l.at.y, l.at.z).sub(p) as any;
-      const ahead = dot(to, R).max(0) as any;
-      const miss = dot(to, to).sub(ahead.mul(ahead)).max(0) as any;
-      env = env.add(
-        vec3(...l.colour)
-          .mul(exp(miss.div(-l.size * l.size)))
-          .mul(step(0.01, ahead))
-      );
-    }
-    const facing = dot(N, V.negate()).clamp(0, 1) as any;
-    const fresnel = float(0.07).add(pow(float(1).sub(facing), float(4)).mul(0.93)) as any;
-    shine = env.mul(fresnel.mul(1.8)).mul(puddle.add(damp.mul(float(1).sub(puddle)).mul(0.2))) as any;
-    flat = normalize(cameraViewMatrix.mul(vec4(N, 0)).xyz) as any;
+    const depth = wetness.add(ragged.sub(0.5).mul(0.23)).add(fine.sub(0.5).mul(0.07)) as any;
+    puddle = level.mul(smoothstep(0.26, 0.38, depth));
+    const meniscus = level.mul(float(1).sub(smoothstep(0.008, 0.042, abs(depth.sub(0.32))))) as any;
+    const reflected = waterReflection(r, pool);
+    shine = reflected.shine.mul(puddle.add(damp.mul(float(1).sub(puddle)).mul(0.2)).add(meniscus.mul(0.42))) as any;
+    flat = reflected.flat;
   }
   // Rust weeping from the pipes' joints: a streak down the wall behind, widening as it goes, and a stain on the floor.
   let rust: any = float(0);
@@ -376,6 +322,119 @@ function weathered(r: Room, tex: Textures, ground: Ground, colour: any, roughnes
   };
 }
 
+// Portal cameras cannot sample a reflection projected for the player's eye.
+// Keep their cheaper local ray approximation and avoid recursively drawing mirrors.
+const planar = uniform(0).onRenderUpdate(({ camera }) => camera?.userData.portalView ? 0 : 1);
+
+function waterReflection(r: Room, pool: NonNullable<Ground["reflection"]>, basin = false) {
+  const p = positionWorld as any;
+  // Rings spreading from where drops land: each a short wave travelling out, fading as it goes.
+  const ring = (c: any, t: any) => {
+    const off = p.xz.sub(c) as any;
+    const d = length(off) as any;
+    const w = d.sub(t.mul(0.34)) as any;
+    const amp = sin(w.mul(75))
+      .mul(exp(abs(w).mul(-28)))
+      .mul(float(1).sub(t).mul(float(1).sub(t))) as any;
+    return off.div(d.max(0.001)).mul(amp) as any;
+  };
+  let slope: any = vec2(0);
+  for (const wake of wakes) {
+    slope = slope.add(ring(wake.xy, wake.z).mul(1.4));
+  }
+  const drift = p.xz.mul(5).add(p.zx.mul(2)).add(vec2(time.mul(0.82), time.mul(-1.15))) as any;
+  slope = slope.add(sin(drift).mul(basin ? 0.045 : 0.009));
+  if (!basin) pool.ripples.forEach((q, i) => {
+    slope = slope.add(ring(vec2(q.x, q.z), fract(time.div(1.7 + (i % 5) * 0.47).add(i * 0.37))));
+  });
+  if (pool.rain) {
+    const cell = floor(p.xz.mul(2.4)) as any;
+    const h = hash(cell.x.mul(57).add(cell.y.mul(113))) as any;
+    const centre = cell.add(vec2(h.mul(0.5).add(0.25), fract(h.mul(13.7)).mul(0.5).add(0.25))).div(2.4) as any;
+    slope = slope.add(ring(centre, fract(time.mul(0.85).add(h.mul(7)))).mul(pool.rain(p.x, p.z)));
+  }
+  // Attenuate fine ripples at grazing angles to keep distant edges stable.
+  const V = normalize(p.sub(cameraPosition)) as any;
+  const strength = smoothstep(0.015, 0.42, abs(V.y)).mul(0.43).add(0.07) as any;
+  const N = normalize(vec3(slope.x.negate().mul(strength), 1, slope.y.negate().mul(strength))) as any;
+  const flat = normalize(cameraViewMatrix.mul(vec4(N, 0)).xyz) as any;
+  const facing = dot(N, V.negate()).clamp(0, 1) as any;
+  const fresnel = float(0.055).add(pow(float(1).sub(facing), float(5)).mul(0.945)) as any;
+  const map = basin ? pool.maps.basin : pool.maps.floor;
+  const shine = Fn(() => {
+    const light = vec3(0).toVar() as any;
+    If(planar.greaterThan(0.5), () => {
+      // The reflected camera reverses its local Y to preserve handedness.
+      const ripple = cameraViewMatrix.mul(vec4(N.sub(vec3(0, 1, 0)), 0)).xy as any;
+      const uv = vec2(screenUV.x, screenUV.y.oneMinus()).add(ripple.mul(0.12)).clamp(0.001, 0.999);
+      light.assign(texture(map.texture, uv).level(float(0)).rgb.mul(fresnel.mul(1.35)));
+    }).Else(() => {
+      light.assign(localReflection(r, pool, p, V, N).mul(fresnel.mul(1.8)));
+    });
+    return light;
+  })();
+  return { shine, flat };
+}
+
+function localReflection(r: Room, pool: NonNullable<Ground["reflection"]>, p: any, V: any, N: any) {
+  const R = reflect(V, N).add(vec3(1e-5, 1e-5, 1e-5)) as any;
+  // The reflected ray traced to the room's box: the wall it meets (its own scan, lit by a rough tint, brighter higher
+  // up), the sky where it leaves through an opening or over the walls, and every lamp it passes close to.
+  const inverseRay = R.reciprocal() as any;
+  const far = max(vec3(...pool.max.toArray()).sub(p).mul(inverseRay), vec3(...pool.min.toArray()).sub(p).mul(inverseRay)) as any;
+  // Stop the mirror ray at the major interior silhouettes before it reaches
+  // the shell. Reuse the face projection and scan for these stone surfaces.
+  let t: any = min(min(far.x, far.y), far.z);
+  let faceTimes: any = far;
+  for (const box of r.boxes) {
+    if (box.kind !== "block") continue;
+    const span = box.max.clone().sub(box.min);
+    if (span.y < 1 && span.x < 10) continue;
+    const a = vec3(...box.min.toArray()).sub(p).mul(inverseRay) as any;
+    const b = vec3(...box.max.toArray()).sub(p).mul(inverseRay) as any;
+    const lo = min(a, b) as any;
+    const hi = max(a, b) as any;
+    const enter = max(max(lo.x, lo.y), lo.z) as any;
+    const leave = min(min(hi.x, hi.y), hi.z) as any;
+    const closer = enter.greaterThan(0.005).and(enter.lessThan(min(leave, t))) as any;
+    faceTimes = select(closer, lo, faceTimes);
+    t = select(closer, enter, t);
+  }
+  const hit = p.add(R.mul(t)) as any;
+  const onX = step(abs(faceTimes.x.sub(t)), 1e-4) as any;
+  const onY = step(abs(faceTimes.y.sub(t)), 1e-4).mul(float(1).sub(onX)) as any;
+  const face = select(onX.greaterThan(0.5), hit.zy, select(onY.greaterThan(0.5), hit.xz, hit.xy)) as any;
+  const height = pool.max.y - pool.min.y;
+  let env: any = texture(pool.wall, face.mul(pool.scale))
+    .rgb.mul(vec3(...pool.tint))
+    .mul(smoothstep(-0.5, height, hit.y).mul(0.6).add(0.55));
+  const sky = mix(skyLow, skyHigh, smoothstep(0, 0.7, R.y)).mul(skyGlow.mul(0.5).add(0.5)) as any;
+  let open: any = step(pool.wallTop, hit.y);
+  for (const o of r.openings) {
+    const [ua, va] = ([0, 1, 2] as const).filter((x) => x !== o.axis);
+    const at = (v: any, k: number) => (k === 0 ? v.x : k === 1 ? v.y : v.z) as any;
+    const inside = step(o.u[0], at(hit, ua))
+      .mul(step(at(hit, ua), o.u[1]))
+      .mul(step(o.v[0], at(hit, va)))
+      .mul(step(at(hit, va), o.v[1]))
+      .mul(float(1).sub(smoothstep(0.03, 0.12, abs(at(hit, o.axis).sub(o.at))))) as any;
+    open = max(open, inside);
+  }
+  env = mix(env, sky, open.clamp(0, 1));
+  for (const l of pool.lamps) {
+    const to = vec3(l.at.x, l.at.y, l.at.z).sub(p) as any;
+    const ahead = dot(to, R).max(0) as any;
+    const miss = dot(to, to).sub(ahead.mul(ahead)).max(0) as any;
+    env = env.add(
+      vec3(...l.colour)
+        .mul(exp(miss.div(-l.size * l.size)))
+        .mul(step(0.01, ahead)).mul(step(ahead, t.add(l.size)))
+    );
+  }
+  env = env.add(reflectedRims(p, R, t));
+  return env;
+}
+
 function materialsFor(r: Room, tex: Textures, ground: Ground): Materials {
   const name: RoomName = r.name;
   const w = worldUv();
@@ -392,10 +451,13 @@ function materialsFor(r: Room, tex: Textures, ground: Ground): Materials {
     const s = soilColour(moss);
     return standard(s.colour, normalMap(texture(tex.sandNormal, positionWorld.xz.mul(0.6)), vec2(1.2)), s.roughness);
   };
-  // Still water: black, glossy, a slow shiver across it.
-  const water = new THREE.MeshStandardNodeMaterial({ roughness: 0.04, metalness: 0 });
-  water.colorNode = vec3(0.004, 0.006, 0.008);
-  water.normalNode = normalMap(texture(tex.sandNormal, positionWorld.xz.mul(0.35).add(vec2(time.mul(0.012), time.mul(0.007)))), vec2(0.08)) as any;
+  const water = new THREE.MeshStandardNodeMaterial({ roughness: 0.11, metalness: 0 });
+  if (name === "night" && ground.reflection) {
+    const pool = waterReflection(r, ground.reflection, true);
+    water.colorNode = vec3(0.004, 0.016, 0.021);
+    water.normalNode = pool.flat;
+    water.emissiveNode = pool.shine;
+  }
   if (name === "hall") {
     const s = w.mul(0.42) as any;
     const scan = texture(tex.concrete, s).rgb as any;
@@ -470,14 +532,15 @@ function materialsFor(r: Room, tex: Textures, ground: Ground): Materials {
       .mul(0.22)
       .add(0.9) as any;
     const f = positionWorld.xz.mul(vec2(0.25, 0.5)).add(vec2(board.mul(0.37), row.mul(0.11))) as any;
-    const floor = standard(
+    const boards = weathered(r, tex, ground,
       texture(tex.oak, f)
         .rgb.mul(vec3(1.05, 1.0, 0.95))
         .mul(tone)
         .mul(float(1).sub(seam.mul(0.55))),
-      normalMap(texture(tex.oakNormal, f), vec2(0.7)),
-      texture(tex.oakRough, f).r.mul(0.6).add(0.12).add(seam.mul(0.3))
+      texture(tex.oakRough, f).r.mul(0.6).add(0.12).add(seam.mul(0.3)),
+      { moss: 0, damp: 0.18, grime: 0.12, tone: [0.7, 0.8, 0.55], dirt: [0.42, 0.4, 0.36] }
     );
+    const floor = wetFloor(boards, normalMap(texture(tex.oakNormal, f), vec2(0.7)));
     // Oak beams and planters, the grain along their length.
     const g = vec2(positionWorld.z.mul(0.25), positionWorld.x.add(positionWorld.y).mul(0.5)) as any;
     const accent = standard(texture(tex.oak, g).rgb.mul(vec3(0.78, 0.68, 0.56)), normalMap(texture(tex.oakNormal, g), vec2(0.6)), texture(tex.oakRough, g).r.mul(0.5).add(0.3));
@@ -605,10 +668,27 @@ function materialsFor(r: Room, tex: Textures, ground: Ground): Materials {
 // through to rust. Its blotches are in world space, so the run's joints don't show.
 function pipeMaterial() {
   const m = new THREE.MeshStandardNodeMaterial();
-  const kind = attribute("aPaint", "float") as any;
+  const finish = attribute("aPaint", "vec3") as any;
+  const kind = finish.x;
+  const offset = finish.y;
+  const age = finish.z;
   const p = positionWorld as any;
-  const a = blotch(vec2(p.x.add(p.z), p.y).mul(1.2)) as any;
-  const b = blotch(vec2(p.x.sub(p.z), p.y).mul(4.3), "g") as any;
+  // Span roughly 24 metres before wrapping. Each run cuts the field at
+  // its own angle, with the same coordinates on elbows and reflected pipes.
+  const axis = vec2(p.x.add(p.z.mul(0.73)).add(p.y.mul(0.37)), p.y.add(p.z.mul(0.41)).sub(p.x.mul(0.57))) as any;
+  const skew = offset.sub(0.5).mul(1.4);
+  const uv = vec2(axis.x.add(axis.y.mul(skew)), axis.y.sub(axis.x.mul(skew)))
+    .mul(age.mul(0.36).add(0.76));
+  const origin = vec2(offset, age);
+  const field = texture(blotches, uv.mul(0.041).add(origin));
+  // Broad, irregular islands of oxidation with smaller flakes along their
+  // edges. Warp each finer scale with the previous one to avoid regular bands.
+  const warp = field.ba.sub(0.5);
+  const flakes = texture(blotches, uv.mul(0.127).add(origin.yx).add(warp.mul(0.042)));
+  const grain = texture(blotches, uv.mul(0.37).add(flakes.ab.mul(0.066)).add(origin));
+  const wear = field.r.sub(0.5).mul(0.46).add(age.sub(0.5).mul(0.24));
+  const a = warp.x.mul(1.54).add(flakes.a.sub(0.5).mul(0.79)).add(wear).add(0.5).clamp(0, 1);
+  const b = warp.y.mul(1.06).add(flakes.b.sub(0.5).mul(1.24)).add(grain.a.sub(0.5).mul(0.58)).add(wear).add(0.5).clamp(0, 1);
   const rust = mix(vec3(0.13, 0.055, 0.025), vec3(0.4, 0.18, 0.07), b) as any;
   const scaled = smoothstep(0.32, 0.7, a.add(b.mul(0.3)).sub(0.15)) as any;
   const iron = mix(vec3(0.06, 0.055, 0.05), rust, scaled) as any;
@@ -644,8 +724,7 @@ function pipeMaterial() {
 // How each box is drawn: stone with worn, chipped arrises (the court's sandstone heavily, the night atrium's limestone and
 // the hall's concrete a little), the night atrium's piers in real brick courses, and everything else (walls, floors,
 // the gallery's crisp plaster and oak) as plain boxes, only their faces that can be seen.
-function shapeOf(r: Room, b: Box, i: number) {
-  const seen = seenFaces(b, r.boxes);
+function shapeOf(r: Room, b: Box, i: number, seen: boolean[]) {
   const tall = b.max.y - b.min.y;
   if (r.name === "night" && b.kind === "block" && tall > 5) return brickPier(b, 0.53, b.max.y, BRICK.scale, BRICK.joint, i + 1);
   const worn: Partial<Record<RoomName, Partial<Record<Kind, number>>>> = {
@@ -658,11 +737,11 @@ function shapeOf(r: Room, b: Box, i: number) {
 }
 
 // Where water stands in each room: under the night atrium's open slot where the rain comes in, under the joints of the
-// pipes that weep, below the hall's slits where rain blows in, round the court's downpipes and its tap. The gallery is
-// kept dry.
+// pipes that weep, below the hall's slits where rain blows in, round the court's downpipes and its tap. Rain also blows in by the gallery windows.
 // How each wet room's walls look in its puddles: which scan, at what scale, how lit; and where the sky begins over the
 // walls (the court's cornice; the others are roofed, their sky only through their openings).
-const REFLECTS: Record<Exclude<RoomName, "gallery">, { wall: "concrete" | "brick" | "sandstone"; scale: number; tint: [number, number, number]; wallTop: number }> = {
+const REFLECTS: Record<RoomName, { wall: "concrete" | "brick" | "sandstone"; scale: number; tint: [number, number, number]; wallTop: number }> = {
+  gallery: { wall: "concrete", scale: 0.3, tint: [1.3, 1.24, 1.15], wallTop: 99 },
   hall: { wall: "concrete", scale: 0.42, tint: [1.15, 0.8, 0.5], wallTop: 99 },
   night: { wall: "brick", scale: 1 / (14 * 0.075), tint: [0.09, 0.07, 0.09], wallTop: 99 },
   court: { wall: "sandstone", scale: 0.22, tint: [1.5, 1.2, 0.85], wallTop: 7.85 }
@@ -672,17 +751,32 @@ const SPOUTS: Partial<Record<RoomName, [number, number][]>> = {
     [-7.5, 8.42],
     [1.2, 8.42],
     [11.4, -1.8],
-    [3, -5.3]
+    [3, -5.3], [-9.8, -4.9], [8.35, -4.9]
   ]
 };
 function wetFor(r: Room, drips: { floor: THREE.Vector3 }[]) {
-  if (r.name === "gallery") return undefined;
   const list: [number, number, number][] = drips.map((d, i) => [d.floor.x, d.floor.z, 0.6 + ((i * 0.37) % 1) * 0.5]);
+  if (r.name === "gallery") list.push([8.4, 4.6, 1.7], [7.1, 4.1, 0.75], [8.6, 0, 1.6], [8.3, -4.5, 1.9], [0.5, 2.7, 1.45], [-0.9, 2, 0.76]);
+  if (r.name === "hall") list.push([0.3, 3.5, 1.55], [1, 2.8, 0.85], [-0.25, 0.2, 1.15]);
+  if (r.name === "court") list.push([0.7, 4.5, 1.45], [1.6, 1, 1.8]);
+  if (r.name === "night") list.push([-6.4, 2.4, 1.5], [-4.3, 1.9, 1.05]);
   if (r.name === "hall")
     list.push([8.0, -5.4, 1.3], [7.9, 1.9, 1.0], [8.0, 5.4, 1.2], [8.2, -1.9, 0.8], [2.4, -6.2, 1.0], [-1.6, 2.6, 1.5], [3.6, -2.4, 1.1], [-4.8, -3.2, 1.3], [0.8, -0.6, 0.7], [-6.4, 5.6, 0.9]);
   if (r.name === "court") list.push([-7.5, 8.0, 1.2], [1.2, 8.0, 1.1], [10.9, -1.8, 1.3], [3, -4.8, 1.0], [-0.5, 4.2, 1.3], [-4.2, -2.6, 1.0], [5.2, 2.6, 0.9], [9.5, -4.6, 0.8]);
   if (r.name === "night") list.push([-4.6, 0.3, 1.4], [3.8, -0.4, 1.6], [-0.2, 2.2, 0.9], [5.8, 0.6, 0.9], [-8.8, -5.6, 0.8], [-6.5, 5.4, 1.1], [8.6, 2.2, 1.0], [-2.2, -5.4, 1.0], [0.4, 5.6, 0.9]);
-  const pools = puddles(list);
+  // Overlapping pools fed by the downpipes and seams. The irregular shore
+  // is baked once into the same ground texture as dirt and plant roots.
+  const runoff: Record<RoomName, [number, number, number][]> = {
+    hall: [[-0.6, 4.3, 2.1], [1.6, 4, 1.2], [-2.1, 1.4, 1.9], [-1.1, -1.2, 2.4],
+      [0.8, -2, 1.85], [3.95, -3.95, 2.1], [-4, -4, 1.85], [5.65, -1.6, 2.35], [5.9, 3.7, 2.3]],
+    gallery: [[-2.1, -1, 1.8], [-2.6, 0.5, 1.35], [1.3, 3.5, 1.5], [3.1, 3.8, 1.2],
+      [5.2, 0.4, 2], [6.7, 0, 1.5], [-5, -5.5, 1.5], [-4.2, 6.7, 1.4]],
+    night: [[-7.5, 2.8, 2.15], [-6, 0.3, 2.6], [-3.3, -1, 2.25], [0.3, -2.5, 2.3],
+      [1, 2.1, 1.75], [5, 1.2, 2.35], [7.4, -1.3, 2.8], [-4, -5.8, 2.3], [0.2, 4.8, 1.85]],
+    court: [[-9.8, -4.9, 2.3], [8.35, -4.9, 2.4], [-3.2, -4.6, 2.2], [-1.2, -3.3, 1.9],
+      [1, -2.2, 2.3], [2, 2.8, 1.65], [0.1, 5.35, 2], [-4.45, 1.2, 2.3], [8, 2.7, 2]]
+  };
+  const pools = puddles(list.concat(runoff[r.name]));
   if (r.name !== "night") return pools;
   // Under the slot, a long wet strip, deepest in its middle.
   return (x: number, z: number) => Math.max(pools(x, z), (Math.abs(x) < 7.4 && Math.abs(z) < 1.6 ? 1 - Math.abs(z) / 1.6 : 0) * (Math.sin(x * 1.3) * 0.3 + Math.sin(x * 0.47 + 1) * 0.4 + 0.45));
@@ -699,7 +793,12 @@ const skyClouds = uniform(0);
 // The heavy part of building the rooms, with no materials in it: each room's pipes, its ground map and its stone,
 // merged a kind at a time. Done behind the loader, a step at a time with a break between, while the scans download: done
 // in one go, it was a frame of a second or more (several on a phone), long enough for a phone to give up on the tab.
-type Prepared = { pipes: ReturnType<typeof buildPipes>; ground: Ground; byKind: Map<Kind, THREE.BufferGeometry> };
+type Prepared = {
+  pipes: ReturnType<typeof buildPipes>;
+  ground: Ground;
+  byKind: Map<Kind, THREE.BufferGeometry>;
+  simplified: Map<Kind, THREE.BufferGeometry>;
+};
 async function prepareRooms(tier: QualityTier) {
   // A break for the page to draw the loader (a message, not a timer, which a hidden tab holds back to a second).
   const pause = () =>
@@ -724,6 +823,7 @@ async function prepareRooms(tier: QualityTier) {
     await breathe();
     // One mesh a material: every box of that kind, merged.
     const lists = new Map<Kind, THREE.BufferGeometry[]>();
+    const faces = new Map<Box, boolean[]>();
     const put = (kind: Kind, g: THREE.BufferGeometry) => {
       const list = lists.get(kind) ?? [];
       list.push(g);
@@ -732,7 +832,9 @@ async function prepareRooms(tier: QualityTier) {
     for (let i = 0; i < r.boxes.length; i++) {
       const b = r.boxes[i];
       if (b.kind === "hidden") continue;
-      put(b.kind, shapeOf(r, b, i));
+      const seen = seenFaces(b, r.boxes);
+      faces.set(b, seen);
+      put(b.kind, shapeOf(r, b, i, seen));
       await breathe();
     }
     for (const l of r.sconces) {
@@ -745,13 +847,26 @@ async function prepareRooms(tier: QualityTier) {
       byKind.set(kind, mergeGeometries(list)!);
       list.forEach((x) => x.dispose());
     }
-    out.set(r.name, { pipes, ground, byKind });
+    // Preserve the exact planes of the blocks, without tessellating every chip
+    // in a stone edge for every reflected and nested camera.
+    const simplified = new Map<Kind, THREE.BufferGeometry>();
+    for (const kind of ["accent", "block"] as const) {
+      if ((byKind.get(kind)?.index?.count ?? 0) < 3000) continue;
+      const boxes = r.boxes.filter((b) => b.kind === kind).map((b) => plainBox(b, faces.get(b)!));
+      simplified.set(kind, mergeGeometries(boxes)!);
+      boxes.forEach((g) => g.dispose());
+    }
+    out.set(r.name, { pipes, ground, byKind, simplified });
     await breathe();
   }
   return out;
 }
 
-export function Rooms({ name }: { name: RoomName }) {
+export function Rooms({ name, reflections, surface }: {
+  name: RoomName;
+  reflections: Reflections;
+  surface: { current: Ground["wetness"] | null };
+}) {
   // Plants are counted by the tier the visit started on, so Auto stepping down never rebuilds them.
   const { tier } = useQuality();
   const startTier = useRef(tier).current;
@@ -763,22 +878,28 @@ export function Rooms({ name }: { name: RoomName }) {
   const prepared = useRef<Map<RoomName, Prepared> | null>(null);
   if (!prepared.current) prepared.current = suspendRetried(() => prepareRooms(startTier), buildKey);
   useEffect(() => clear(buildKey), [buildKey]);
+  useEffect(() => {
+    surface.current = prepared.current!.get(name)!.ground.wetness;
+    return () => { surface.current = null; };
+  }, [name, surface]);
   const { scene } = useThree();
   const parts = useMemo(() => {
     const geometries: THREE.BufferGeometry[] = [];
     const materials: THREE.Material[] = [];
     const textures: THREE.Texture[] = [];
     const groups = new Map<RoomName, THREE.Group>();
+    const lod = new Map<RoomName, (eye: THREE.Vector3) => void>();
     const plants = plantMaterials({ colour: tex.bark, normal: tex.barkNormal });
     materials.push(...Object.values(plants));
     const pipe = pipeMaterial();
     materials.push(pipe);
     for (const r of ROOMS) {
-      const { pipes, ground, byKind } = prepared.current!.get(r.name)!;
+      const { pipes, ground, byKind, simplified } = prepared.current!.get(r.name)!;
       // What its puddles reflect: the room's box, its walls, sky and lamps (see `weathered`).
-      if (r.name !== "gallery") {
-        const look = REFLECTS[r.name as Exclude<RoomName, "gallery">];
+      {
+        const look = REFLECTS[r.name];
         ground.reflection = {
+          maps: reflections,
           min: r.inside.min.clone(),
           max: r.inside.max.clone().setY(Math.min(r.inside.max.y, 14)),
           wall: tex[look.wall],
@@ -793,7 +914,7 @@ export function Rooms({ name }: { name: RoomName }) {
             })),
             ...r.lamps.map((l) => ({ at: new THREE.Vector3(...l.pos), colour: [7, 3.6, 1.5] as [number, number, number], size: 0.2 }))
           ],
-          ripples: [...pipes.drips.map((d) => d.floor), ...(SPOUTS[r.name] ?? []).map(([x, z]) => new THREE.Vector3(x, 0, z))].slice(0, 10),
+          ripples: [...(SPOUTS[r.name] ?? []).map(([x, z]) => new THREE.Vector3(x, 0, z)), ...pipes.drips.map((d) => d.floor)].slice(0, 10),
           rain: r.name === "night" ? (x: any, z: any) => smoothstep(1.3, 0.9, abs(z)).mul(smoothstep(7.2, 6.8, abs(x))) : undefined
         };
       }
@@ -803,6 +924,16 @@ export function Rooms({ name }: { name: RoomName }) {
       for (const [kind, g] of byKind) {
         geometries.push(g);
         const mesh = new THREE.Mesh(g, m[kind as Exclude<Kind, "hidden">]);
+        if (kind === "floor" || kind === "water") mesh.layers.set(WATER_LAYER);
+        const simple = simplified.get(kind);
+        if (simple) {
+          geometries.push(simple);
+          const view = new THREE.Mesh(simple, mesh.material);
+          view.layers.set(VIEW_LAYER);
+          view.receiveShadow = true;
+          group.add(view);
+          mesh.layers.set(DETAIL_LAYER);
+        }
         mesh.castShadow = kind !== "glow" && kind !== "water";
         mesh.receiveShadow = kind !== "glow";
         group.add(mesh);
@@ -810,7 +941,15 @@ export function Rooms({ name }: { name: RoomName }) {
       if (pipes.geometry) {
         geometries.push(pipes.geometry);
         const mesh = new THREE.Mesh(pipes.geometry, pipe);
+        mesh.layers.set(DETAIL_LAYER);
         mesh.castShadow = mesh.receiveShadow = true;
+        group.add(mesh);
+      }
+      if (pipes.simple) {
+        geometries.push(pipes.simple);
+        const mesh = new THREE.Mesh(pipes.simple, pipe);
+        mesh.layers.set(VIEW_LAYER);
+        mesh.receiveShadow = true;
         group.add(mesh);
       }
       const grown = buildPlants(r, plants, m.block, startTier, ground);
@@ -818,6 +957,7 @@ export function Rooms({ name }: { name: RoomName }) {
       textures.push(ground.texture);
       geometries.push(...grown.geometries);
       group.add(grown.group);
+      lod.set(r.name, grown.updateLod);
       if (r.name === "court") {
         const birds = buildBirds(startTier === "low" ? 14 : 26);
         geometries.push(birds.geometry);
@@ -875,6 +1015,8 @@ export function Rooms({ name }: { name: RoomName }) {
     sun.castShadow = true;
     // A phone's sun shadow at 1k: the map is drawn only when a room comes up, but its memory is held all visit.
     sun.shadow.mapSize.setScalar(isTouch() ? 1024 : 2048);
+    // The first camera may be a mirror. Bake shadows from full geometry.
+    sun.shadow.camera.layers.enable(DETAIL_LAYER);
     sun.shadow.bias = -0.00025;
     sun.shadow.normalBias = 0.012;
     // Nothing that casts a shadow moves far (leaves stir a little about where they are): the map is drawn when a room
@@ -883,17 +1025,24 @@ export function Rooms({ name }: { name: RoomName }) {
     const fill = new THREE.HemisphereLight(0xffffff, 0x000000, 1);
     const bounce = new THREE.PointLight(0xffffff, 0, 16, 1.6);
     const lamps = [0, 1].map(() => new THREE.PointLight(0xffffff, 0, 14, 1.8));
-    return { geometries, materials, textures, groups, skyMesh, sun, fill, bounce, lamps };
+    return { geometries, materials, textures, groups, lod, skyMesh, sun, fill, bounce, lamps };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- built once, at the tier the visit started on.
-  }, [tex]);
+  }, [tex, reflections]);
   useDispose(...parts.geometries, ...parts.materials, ...parts.textures);
 
-  // The main camera draws the fine detail the portals' views leave out (plants.ts, DETAIL_LAYER).
+  // Switch layers on a tier change without rebuilding geometry or moving plants.
   const camera = useThree((st) => st.camera);
   useEffect(() => {
-    camera.layers.enable(DETAIL_LAYER);
-    return () => camera.layers.disable(DETAIL_LAYER);
-  }, [camera]);
+    const detail = tier === "low" ? VIEW_LAYER : DETAIL_LAYER;
+    camera.layers.enable(detail);
+    camera.layers.enable(GROUND_LAYER);
+    camera.layers.enable(WATER_LAYER);
+    return () => {
+      camera.layers.disable(detail);
+      camera.layers.disable(GROUND_LAYER);
+      camera.layers.disable(WATER_LAYER);
+    };
+  }, [camera, tier]);
 
   useEffect(() => {
     scene.add(parts.sun.target);
@@ -977,6 +1126,7 @@ export function Rooms({ name }: { name: RoomName }) {
       aimSun(ROOMS.find((x) => x.name === name) ?? ROOMS[0]);
       redraw.frames = 0;
     }
+    parts.lod.get(name)?.(camera.position);
     if (redraw.frames++ < 60 && redraw.frames % 10 === 1) parts.sun.shadow.needsUpdate = true;
   }, 0.6);
 

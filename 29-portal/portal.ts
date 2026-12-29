@@ -1,5 +1,5 @@
 import * as THREE from "three/webgpu";
-import { faceBounds, room, type Hit } from "./world";
+import { faceRegions, type Hit } from "./world";
 
 // A portal is a living blob of loose jelly. Its outline is where a handful of metaballs merge (BLOBS of them, each on its
 // own loose spring, wandering, and left behind by how the portal moves, so dragging it pulls lobes out of it and lets them
@@ -92,7 +92,8 @@ export const isOpen = (p: Portal) => p.state !== "off";
 // Portals come in pairs: 0 and 1, 2 and 3, and so on.
 export const partnerOf = (i: number) => i ^ 1;
 // Its size on the wall right now, in metres.
-export const extent = (p: Portal) => p.size * p.scale;
+// A landing impulse or a shrinking resize must never exceed the fitted size.
+export const extent = (p: Portal) => p.state === "locked" ? Math.min(p.sizeGoal, p.size * p.scale) : p.size * p.scale;
 
 const basis = new THREE.Matrix4();
 export function quatFrom(right: THREE.Vector3, up: THREE.Vector3, normal: THREE.Vector3, out = new THREE.Quaternion()) {
@@ -100,44 +101,52 @@ export function quatFrom(right: THREE.Vector3, up: THREE.Vector3, normal: THREE.
   return out.setFromRotationMatrix(basis);
 }
 
-// Where a portal of `size` fired along `hit` would land: square to the face, its top up the wall (or, on a floor or
-// ceiling, pointing the way you look), slid wholly onto the face, and down to the floor if it's nearly there. Null if it
-// can't fit, or would cover another.
+// The animated opening can reach farther than HALF. This ellipse is shared
+// with the field in look.ts, with extra clearance for the bright rim.
+export const LIMIT = new THREE.Vector2(0.86, 1.26);
+const GAP = 0.045;
+const BORDER = 0.22;
+const padding = (size: number) => GAP + BORDER * Math.min(size, 1);
+function fitSize(span: number, radius: number) {
+  const free = span * 0.5 - GAP;
+  return free < radius + BORDER ? free / (radius + BORDER) : (free - BORDER) / radius;
+}
+
+// Slide the centre in from the nearest edge. Never jump across a column or
+// ledge to a different part of the wall. Prefer the requested size when it fits.
 export function landing(hit: Hit, forward: THREE.Vector3, size: number, others: Portal[]) {
-  const n = hit.normal.clone();
+  const n = hit.normal;
   const up = Math.abs(n.y) < 0.5 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(forward.x, 0, forward.z).normalize().multiplyScalar(n.y > 0 ? 1 : -1);
   if (up.lengthSq() < 0.5) up.set(0, 0, -1);
   const right = new THREE.Vector3().crossVectors(up, n).normalize();
   up.crossVectors(n, right).normalize();
-  const { lo, hi } = faceBounds(hit);
+  const { u, v, areas } = faceRegions(hit);
+  const radius = (axis: number) => Math.hypot(LIMIT.x * right.getComponent(axis), LIMIT.y * up.getComponent(axis));
+  const rx = radius(u), ry = radius(v);
+  const x = hit.point.getComponent(u), y = hit.point.getComponent(v);
+  let best = 0;
+  let distance = Infinity;
   const pos = hit.point.clone();
-  const margin = 0.06;
-  // A face too small for it (a column, a pier, a narrow sill) takes it smaller, down to the smallest size there is.
-  for (let a = 0; a < 3; a++) {
-    if (Math.abs(n.getComponent(a)) > 0.5) continue;
-    const span = (hi.getComponent(a) - lo.getComponent(a)) / 2 - margin;
-    size = Math.min(size, span / Math.hypot(HALF.x * right.getComponent(a), HALF.y * up.getComponent(a)));
+  for (const a of areas) {
+    if (x < a.left - 1e-6 || x > a.right + 1e-6 || y < a.bottom - 1e-6 || y > a.top + 1e-6) continue;
+    const fit = Math.min(size, fitSize(a.right - a.left, rx), fitSize(a.top - a.bottom, ry));
+    if (fit < SIZES.min - 1e-6 || fit < best) continue;
+    const dx = rx * fit + padding(fit), dy = ry * fit + padding(fit);
+    const cx = THREE.MathUtils.clamp(x, a.left + dx, a.right - dx);
+    const cy = THREE.MathUtils.clamp(y, a.bottom + dy, a.top - dy);
+    const shift = (cx - x) ** 2 + (cy - y) ** 2;
+    if (fit === best && shift >= distance) continue;
+    best = fit;
+    distance = shift;
+    pos.setComponent(u, cx).setComponent(v, cy);
   }
-  if (size < SIZES.min - 1e-6) return null;
-  const hx = HALF.x * size;
-  const hy = HALF.y * size;
-  for (let a = 0; a < 3; a++) {
-    if (Math.abs(n.getComponent(a)) > 0.5) continue;
-    const reach = Math.hypot(hx * right.getComponent(a), hy * up.getComponent(a)) + margin;
-    const min = lo.getComponent(a) + reach;
-    const max = hi.getComponent(a) - reach;
-    if (min > max + 1e-6) return null;
-    pos.setComponent(a, Math.min(max, Math.max(min, pos.getComponent(a))));
-  }
-  // A wall portal low enough to be nearly on the floor sits on it, so you can walk in.
-  const floor = room.current.inside.min.y;
-  if (Math.abs(n.y) < 0.5 && room.current.boxes[hit.box].min.y <= floor + 0.01 && pos.y - hy < floor + 0.7) pos.y = floor + hy + margin;
+  if (!best) return null;
   pos.addScaledVector(n, 0.012);
   for (const o of others) {
     if (o.state !== "locked") continue;
-    if (o.normal.dot(n) > 0.9 && o.pos.distanceTo(pos) < HALF.y * (o.size + size) * 0.8) return null;
+    if (o.normal.dot(n) > 0.9 && o.pos.distanceTo(pos) < HALF.y * (o.sizeGoal + best) * 0.8) return null;
   }
-  return { pos, quat: quatFrom(right, up, n), box: hit.box, size };
+  return { pos, quat: quatFrom(right, up, n), box: hit.box, size: best };
 }
 
 const scratch = { a: new THREE.Vector3(), v: new THREE.Vector3() };
@@ -255,7 +264,12 @@ export function shapeAt(p: Portal, x: number, y: number) {
     const r = p.blobs[i * 3 + 2];
     f += (r * r) / (dx * dx + dy * dy + 4e-4);
   }
-  return 1 / Math.sqrt(f) / radiusAt(p, x / HALF.x, y / HALF.y);
+  const field = 1 / Math.sqrt(f) / radiusAt(p, x / HALF.x, y / HALF.y);
+  if (p.state !== "locked") return field;
+  // Smooth maximum with the same travel limit as the rendered opening.
+  const edge = 1 + (Math.hypot(x / LIMIT.x, y / LIMIT.y) - 1) * 2;
+  const blend = Math.max(0, 0.1 - Math.abs(field - edge));
+  return Math.max(field, edge) + blend * blend * 2.5;
 }
 
 // A point on the outline in the direction `theta` from the middle (metres at size 1).

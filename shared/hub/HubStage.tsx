@@ -391,7 +391,8 @@ export default function HubStage({ day, onStep }: { day: CodevemberDay | null; o
   // changes as one becomes the other.
   // And again when the screen's density changes, as it does when the browser is zoomed or the window moved to another
   // screen: the page as HTML (spaces/mirror.ts) is drawn at the new one, and the GPU's copy must be too.
-  const maxDpr = definition?.maxDpr;
+  const limit = definition?.maxDpr;
+  const maxDpr = typeof limit === "number" ? limit : limit?.[tier];
   const hub = !!loaded && !loaded.day;
   const [ratio, setRatio] = useState(() => globalThis.devicePixelRatio || 1);
   useEffect(() => {
@@ -467,7 +468,7 @@ export default function HubStage({ day, onStep }: { day: CodevemberDay | null; o
           <SettingsProvider value={settings}>
             <GrabProvider value={registry}>
               <LookContext.Provider value={applyLook}>
-                <Post look={look} quality={tier} hasHaze={definition?.passes?.haze !== false} bounce={definition?.passes?.bounce !== false} halfBounce={definition?.passes?.halfBounce === true} overlay={definition?.passes?.overlay === true} veil={definition?.passes?.veil === true} veilScale={definition?.passes?.veilScale} veilBare={definition?.passes?.veilBare === true} depthOfField={definition?.passes?.depthOfField} sideBlur={definition?.passes?.sideBlur} chromatic={definition?.passes?.chromatic} rush={definition?.passes?.rush ?? definition?.explore === true} toneMapping={definition?.passes?.toneMapping} temporal={definition?.passes?.temporal} occlusion={definition?.passes?.occlusion} phase={phase} />
+                <Post look={look} quality={tier} hasHaze={definition?.passes?.haze !== false} bounce={definition?.passes?.bounce !== false} halfBounce={definition?.passes?.halfBounce === true} overlay={definition?.passes?.overlay === true} overlayScale={definition?.passes?.overlayScale} veil={definition?.passes?.veil === true} veilScale={definition?.passes?.veilScale} veilBare={definition?.passes?.veilBare === true} depthOfField={definition?.passes?.depthOfField} sideBlur={definition?.passes?.sideBlur} chromatic={definition?.passes?.chromatic} rush={definition?.passes?.rush ?? definition?.explore === true} toneMapping={definition?.passes?.toneMapping} temporal={definition?.passes?.temporal} occlusion={definition?.passes?.occlusion} phase={phase} />
                 <AdaptiveQuality
                   choice={choice}
                   // On the last day the tier is held: a step down rebuilds every pass in view (a stall the visitor sees as

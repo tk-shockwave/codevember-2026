@@ -168,6 +168,7 @@ type PostProps = {
   bounce?: boolean;
   halfBounce?: boolean;
   overlay?: boolean;
+  overlayScale?: number;
   veil?: boolean;
   veilScale?: number;
   veilBare?: boolean;
@@ -196,6 +197,7 @@ export function Post({
   bounce = true,
   halfBounce = false,
   overlay = false,
+  overlayScale = 1,
   veil = false,
   veilScale = 0.5,
   veilBare = false,
@@ -250,13 +252,13 @@ export function Post({
       scenePass.setMRT(
         mrt({
           output,
-          diffuseColor,
+          ...(tier === "high" && bounce ? { diffuseColor } : {}),
           normal: packNormalToRGB(normalView),
-          velocity
+          ...(temporal === false ? {} : { velocity })
         })
       );
       scenePass.getTexture("normal").type = THREE.UnsignedByteType;
-      scenePass.getTexture("diffuseColor").type = THREE.UnsignedByteType;
+      if (tier === "high" && bounce) scenePass.getTexture("diffuseColor").type = THREE.UnsignedByteType;
 
       const beauty = scenePass.getTextureNode("output");
       const depth = scenePass.getTextureNode("depth");
@@ -336,7 +338,7 @@ export function Post({
       held = null;
     }
 
-    if (depthOfField && (tier !== "low" || depthOfField.onLow)) {
+    if (depthOfField?.range !== undefined && (tier !== "low" || depthOfField.onLow)) {
       const seen = scenePass.getViewZNode() as any;
       const viewZ = depthOfField.depth ? depthOfField.depth(seen) : seen;
       const depth = isSky ? isSky.select((focusDistance as any).negate(), viewZ) : viewZ;
@@ -436,6 +438,7 @@ export function Post({
       overlayLayer.enable(OVERLAY_LAYER);
       const overlayPass: any = pass(scene, camera, { depthBuffer: false } as any);
       overlayPass.setLayers(overlayLayer);
+      overlayPass.setResolutionScale(overlayScale);
       color = vec4(color.rgb.add(overlayPass.rgb), color.a);
       sceneDepth = scenePass.getTextureNode("depth");
     }
@@ -464,7 +467,7 @@ export function Post({
     return { stack, tuners, hazeDepth, sceneDepth };
     // Only the things that change the graph's shape are dependencies. Look values go through tuners.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gl, scene, camera, quality, hasHaze, bounce, overlay, veil, veilScale, veilBare, depthOfField, sideBlur, chromatic, rush, halfBounce, toneMapping, temporal, occlusion, uniforms]);
+  }, [gl, scene, camera, quality, hasHaze, bounce, overlay, overlayScale, veil, veilScale, veilBare, depthOfField, sideBlur, chromatic, rush, halfBounce, toneMapping, temporal, occlusion, uniforms]);
 
   useEffect(() => {
     gl.toneMappingExposure = look.exposure;

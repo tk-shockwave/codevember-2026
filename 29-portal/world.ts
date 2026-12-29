@@ -426,10 +426,54 @@ export function raycast(origin: THREE.Vector3, direction: THREE.Vector3, far = 8
   return best;
 }
 
-// The rectangle of a box's face that lies open to the room, for a portal to stay within.
-export function faceBounds(hit: Hit) {
-  const b = room.current.boxes[hit.box];
-  const lo = b.min.clone().max(room.current.inside.min);
-  const hi = b.max.clone().min(room.current.inside.max);
-  return { lo, hi };
+// The same face can have several usable regions, e.g. above and below a
+// balcony. Cache the maximal clear rectangles, since aim checks run every frame.
+type Region = { left: number; right: number; bottom: number; top: number };
+const regions = new WeakMap<Box, Map<number, Region[]>>();
+
+export function faceRegions(hit: Hit) {
+  const { boxes, inside } = room.current;
+  const face = boxes[hit.box];
+  const axis = hit.normal.x ? 0 : hit.normal.y ? 1 : 2;
+  const sign = hit.normal.getComponent(axis);
+  const u = axis === 0 ? 2 : 0;
+  const v = axis === 1 ? 2 : 1;
+  const key = (axis + 1) * sign;
+  const cache = regions.get(face) ?? new Map<number, Region[]>();
+  const cached = cache.get(key);
+  if (cached) return { u, v, areas: cached };
+
+  const lo = face.min.clone().max(inside.min);
+  const hi = face.max.clone().min(inside.max);
+  const plane = (sign > 0 ? face.max : face.min).getComponent(axis);
+  let areas: Region[] = [{ left: lo.getComponent(u), right: hi.getComponent(u), bottom: lo.getComponent(v), top: hi.getComponent(v) }];
+  for (const b of boxes) {
+    if (b === face) continue;
+    const near = sign * ((sign > 0 ? b.min : b.max).getComponent(axis) - plane);
+    const far = sign * ((sign > 0 ? b.max : b.min).getComponent(axis) - plane);
+    // Only solids touching or projecting just in front of this surface.
+    if (near > 0.08 || far <= 0.001) continue;
+    const x0 = b.min.getComponent(u), x1 = b.max.getComponent(u);
+    const y0 = b.min.getComponent(v), y1 = b.max.getComponent(v);
+    const next: Region[] = [];
+    for (const a of areas) {
+      if (x0 >= a.right || x1 <= a.left || y0 >= a.top || y1 <= a.bottom) {
+        next.push(a);
+        continue;
+      }
+      // Overlap is intentional. Keep the full width above a plinth and the
+      // full height beside it, without introducing artificial seams.
+      if (x0 > a.left) next.push({ ...a, right: x0 });
+      if (x1 < a.right) next.push({ ...a, left: x1 });
+      if (y0 > a.bottom) next.push({ ...a, top: y0 });
+      if (y1 < a.top) next.push({ ...a, bottom: y1 });
+    }
+    areas = next.filter((a, i) => !next.some((b, j) =>
+      i !== j && a.left >= b.left && a.right <= b.right && a.bottom >= b.bottom && a.top <= b.top &&
+      (j < i || a.left > b.left || a.right < b.right || a.bottom > b.bottom || a.top < b.top)
+    ));
+  }
+  cache.set(key, areas);
+  regions.set(face, cache);
+  return { u, v, areas };
 }

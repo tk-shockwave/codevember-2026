@@ -1,10 +1,7 @@
 import { sound } from "../shared/engine/sound";
 
-// Every sound a portal makes, all but two synthesised: a deep whoomp as it is called up, a whoosh as it is thrown, a sub
-// drop and splat as it lands, a chord when the two link, the recorded cinematic whoosh as you walk through, its collapse,
-// and the recorded hum while it is open; and footsteps on stone. Everything goes through a big concrete hall's reverb.
-// (The other sets and the pickers that chose between them are shelved in notes/codevember/shelved/29-portal/.)
 
+// Synthesized portal effects and footsteps share the hall reverb.
 type Ctx = { c: AudioContext; out: AudioNode; wet: AudioNode; at: number };
 
 // ---- The hall's reverb, made once ----------------------------------------------------------------------------------
@@ -46,46 +43,6 @@ function noise(c: BaseAudioContext) {
     noises.set(c, b);
   }
   return b;
-}
-
-// ---- Two recordings (ElevenLabs, made by the owner; licensed to this site only) ------------------------------------
-// Fetched and decoded once, in warmSound(), never on a click. The open-source copy has no audio, and until they are
-// decoded the synthesised Whoomp versions play in their place.
-
-const RECORDED = { whoosh: "/assets/29-portal/sfx/cinematic-whoosh.mp3", hum: "/assets/29-portal/sfx/portal-hum.mp3" };
-const recorded: { whoosh: AudioBuffer | null; hum: AudioBuffer | null } = { whoosh: null, hum: null };
-let recordingsAsked = false;
-
-// The hum made into a seamless loop: its last 0.6 s faded (equal power) into its first, and that tail cut off, so the
-// end runs on into the start with no click and no dip.
-function seamless(b: AudioBuffer) {
-  const fade = Math.floor(b.sampleRate * 0.6);
-  const length = b.length - fade;
-  const out = new AudioBuffer({ numberOfChannels: b.numberOfChannels, length, sampleRate: b.sampleRate });
-  for (let ch = 0; ch < b.numberOfChannels; ch++) {
-    const from = b.getChannelData(ch);
-    const to = out.getChannelData(ch);
-    to.set(from.subarray(0, length));
-    for (let i = 0; i < fade; i++) {
-      const k = (i / fade) * (Math.PI / 2);
-      to[i] = from[i] * Math.sin(k) + from[length + i] * Math.cos(k);
-    }
-  }
-  return out;
-}
-
-function loadRecordings() {
-  if (recordingsAsked) return;
-  recordingsAsked = true;
-  const Offline = window.OfflineAudioContext;
-  if (!Offline) return;
-  const load = (url: string) =>
-    fetch(url)
-      .then((answer) => (answer.ok ? answer.arrayBuffer() : null))
-      .then((data) => (data ? new Offline(1, 1, 48000).decodeAudioData(data) : null))
-      .catch(() => null);
-  void load(RECORDED.whoosh).then((b) => (recorded.whoosh = b));
-  void load(RECORDED.hum).then((b) => (recorded.hum = b ? seamless(b) : null));
 }
 
 // ---- Building blocks -----------------------------------------------------------------------------------------------
@@ -196,37 +153,11 @@ const WHOOMP: Voice = {
   hum: { type: "sine", f: 55, detune: 1.5, lp: 380, wobble: 0.3, gain: 0.22, rush: 1 }
 };
 
-// The recorded hum's level; the oscillators are silent while it plays. Without it, Whoomp's hum.
-const RECORDED_HUM = 0.5;
-const HUSH: Hum = { ...WHOOMP.hum, gain: 0, rush: 0.8 };
-function humNow() {
-  return recorded.hum ? { h: HUSH, level: RECORDED_HUM } : { h: WHOOMP.hum, level: 0 };
-}
-
-// Walking through: the cinematic whoosh (mastered far hotter than the synth, hence its low level), a little higher or
-// lower each time, cut where its tail goes silent and faded over its last fifth. Without it, Whoomp's rush.
-function through(x: Ctx) {
-  const b = recorded.whoosh;
-  if (!b) return WHOOMP.through(x);
-  const seconds = 3.45;
-  const level = 0.35;
-  const src = x.c.createBufferSource();
-  src.buffer = b;
-  src.playbackRate.value = 0.96 + Math.random() * 0.08;
-  const g = x.c.createGain();
-  g.gain.setValueAtTime(level, x.at);
-  g.gain.setValueAtTime(level, x.at + seconds * 0.8);
-  g.gain.linearRampToValueAtTime(0, x.at + seconds);
-  src.connect(g).connect(x.out);
-  src.start(x.at);
-  src.stop(x.at + seconds + 0.02);
-}
-
 export const portalSound = {
   summon: (pan = 0) => play((x) => WHOOMP.summon(x), pan, 0.3),
   land: (pan = 0, hard = 1) => play((x) => WHOOMP.land(x, hard), pan, 0.45),
   link: () => play((x) => WHOOMP.link(x), 0, 0.5),
-  through: () => play((x) => through(x), 0, 0.4),
+  through: () => play((x) => WHOOMP.through(x), 0, 0.4),
   close: (pan = 0) => play((x) => WHOOMP.close(x), pan, 0.35),
   fizzle: () => play((x) => WHOOMP.fizzle(x), 0, 0.2),
   // Thrown: a whoosh that falls in pitch as it flies off, longer the further it goes.
@@ -281,9 +212,6 @@ export function makeLoop(): Loop {
     rush: BiquadFilterNode;
     rushGain: GainNode;
     pan: StereoPannerNode;
-    sample: AudioBufferSourceNode | null;
-    sampleLp: BiquadFilterNode;
-    sampleGain: GainNode;
   } = null;
   const build = () =>
     sound.custom((c, master) => {
@@ -316,23 +244,17 @@ export function makeLoop(): Loop {
       const rushGain = c.createGain();
       rushGain.gain.value = 0;
       src.connect(rush).connect(rushGain).connect(pan);
-      const sampleLp = c.createBiquadFilter();
-      sampleLp.type = "lowpass";
-      sampleLp.frequency.value = 2500;
-      const sampleGain = c.createGain();
-      sampleGain.gain.value = 0;
-      sampleLp.connect(sampleGain).connect(pan);
       a.start();
       b.start();
       lfo.start();
       src.start();
-      nodes = { c, a, b, lfo, lfoDepth, lp, humGain, rush, rushGain, pan, sample: null, sampleLp, sampleGain };
+      nodes = { c, a, b, lfo, lfoDepth, lp, humGain, rush, rushGain, pan };
       loop.retune();
     });
   const loop: Loop = {
     retune: () => {
       if (!nodes) return;
-      const { h } = humNow();
+      const h = WHOOMP.hum;
       const t = nodes.c.currentTime;
       nodes.a.type = h.type;
       nodes.b.type = h.type;
@@ -347,21 +269,9 @@ export function makeLoop(): Loop {
         if (near > 0.001) build();
         return;
       }
-      const { h, level } = humNow();
+      const h = WHOOMP.hum;
       const t = nodes.c.currentTime;
-      // The recording starts once, when first wanted, somewhere random in it, so a pair never hums in phase.
-      if (level && !nodes.sample && recorded.hum) {
-        const src = nodes.c.createBufferSource();
-        src.buffer = recorded.hum;
-        src.loop = true;
-        src.connect(nodes.sampleLp);
-        src.start(0, Math.random() * recorded.hum.duration);
-        nodes.sample = src;
-      }
       const loud = near * (carried ? 1 : 0.6) * (1 + Math.min(speed, 3) * 0.25);
-      nodes.sampleGain.gain.setTargetAtTime(loud * level, t, 0.08);
-      nodes.sample?.playbackRate.setTargetAtTime(1 + Math.min(speed, 6) * 0.025, t, 0.08);
-      nodes.sampleLp.frequency.setTargetAtTime(2500 * (1 + Math.min(speed, 6) * 0.5), t, 0.08);
       nodes.humGain.gain.setTargetAtTime(loud * h.gain, t, 0.08);
       nodes.rushGain.gain.setTargetAtTime(near * h.rush * Math.min(speed * speed * 0.03, 0.4), t, 0.05);
       nodes.rush.frequency.setTargetAtTime(300 + Math.min(speed, 8) * 380, t, 0.05);
@@ -377,7 +287,6 @@ export function makeLoop(): Loop {
 // or throw doesn't build them on the spot. True once done.
 let warmed = false;
 export function warmSound() {
-  loadRecordings();
   if (warmed) return true;
   sound.custom((c, master) => {
     hall(c, master);
@@ -392,32 +301,35 @@ export function warmSound() {
 
 const vary = (amount: number) => 1 + (Math.random() * 2 - 1) * amount;
 const ball = () => 0.065 + Math.random() * 0.03;
-const WET = 0.16;
+const STEP_REVERB = 0.09;
 // `side` is -1 for the left foot and 1 for the right: the left a touch lower. Every step varies a little.
 function footfall(x: Ctx, g: number, side: number) {
   const v = vary(0.12) * (1 + side * 0.03);
-  hiss(x, { type: "lowpass", from: 1300 * v, to: 220, q: 0.9, attack: 0.002, release: 0.06, gain: 0.75 * g });
-  tone(x, { from: 120 * v, to: 70, attack: 0.002, release: 0.05, gain: 0.3 * g });
-  hiss(x, { type: "bandpass", from: 1700 * vary(0.15), q: 1.2, attack: 0.003, release: 0.045, gain: 0.25 * g, delay: ball() });
+  hiss(x, { type: "lowpass", from: 1300 * v, to: 220, q: 0.9, attack: 0.002, hold: 0.012, release: 0.11, gain: 0.85 * g });
+  hiss(x, { type: "bandpass", from: 1700 * vary(0.15), q: 1.2, attack: 0.003, hold: 0.008, release: 0.09, gain: 0.16 * g, delay: ball() });
 }
 
-// Footsteps, left and right in turn, a little to each side.
-let foot = 1;
-export function step(gain = 1) {
-  foot = -foot;
-  play((x) => footfall(x, gain * vary(0.1), foot), foot * 0.06 + (Math.random() - 0.5) * 0.04, WET);
+// A short spray on impact, then a lighter flick as the toe lifts.
+function spray(x: Ctx, gain: number) {
+  hiss(x, { from: 950 * vary(0.15), to: 4600, attack: 0.009, hold: 0.02, release: 0.19, gain: 0.62 * gain });
+  hiss(x, { from: 3600 * vary(0.2), to: 1500, q: 1.6, attack: 0.006, release: 0.16, gain: 0.32 * gain, delay: ball() });
 }
 
-// Landing from a fall: both feet a beat apart on the same surface, and the body's weight under them.
-export function land(gain = 1) {
-  play(
-    (x) => {
-      footfall(x, gain * 1.1, -1);
-      footfall({ ...x, at: x.at + 0.018 + Math.random() * 0.012 }, gain, 1);
-      hiss(x, { type: "lowpass", from: 500, to: 90, q: 0.7, attack: 0.003, release: 0.18, gain: 0.6 * gain });
-      tone(x, { from: 90, to: 45, attack: 0.002, release: 0.14, gain: 0.35 * gain });
-    },
-    0,
-    WET + 0.08
-  );
+function contact(x: Ctx, side: number, gain: number, wet: boolean) {
+  // Keep the splash audible independently of the softer sole.
+  const sole = gain * (wet ? 0.31 : 0.39);
+  footfall(x, sole, side);
+  if (wet) spray(x, gain);
+}
+
+export function step(side: number, pace: number, weight: number, wet: boolean) {
+  const gain = (0.68 + 0.34 * weight + 0.26 * pace) * vary(0.105);
+  play((x) => contact(x, side, gain, wet), side * 0.065, STEP_REVERB);
+}
+
+export function land(gain = 1, wet = false) {
+  play((x) => {
+    contact(x, -1, gain, wet);
+    contact({ ...x, at: x.at + 0.026 * vary(0.25) }, 1, gain * 0.78, false);
+  }, 0, STEP_REVERB + 0.05);
 }

@@ -147,6 +147,7 @@ export function bakeGround(r: Room, wet?: (x: number, z: number) => number) {
     // through its openings (and over its walls up to `wallTop`, for a court open to the sky), and its lamps as glows; drops
     // fall into the puddles at `ripples` (and as rain, where `rain` says).
     reflection: null as null | {
+      maps: import("./water").Reflections;
       min: THREE.Vector3;
       max: THREE.Vector3;
       wall: THREE.Texture;
@@ -155,7 +156,7 @@ export function bakeGround(r: Room, wet?: (x: number, z: number) => number) {
       wallTop: number;
       lamps: { at: THREE.Vector3; colour: [number, number, number]; size: number }[];
       ripples: THREE.Vector3[];
-      rain?: (x: any, z: any) => any;
+      rain?: (x: THREE.Node<"float">, z: THREE.Node<"float">) => THREE.Node<"float">;
     },
     // How hemmed in the ground is at a point (0 to ~0.7).
     hemmed: (x: number, z: number) => {
@@ -171,6 +172,10 @@ export function bakeGround(r: Room, wet?: (x: number, z: number) => number) {
       const gx = at(x - 0.12, z) - at(x + 0.12, z);
       const gz = at(x, z - 0.12) - at(x, z + 0.12);
       return Math.hypot(gx, gz) < 1e-4 ? NaN : Math.atan2(gx, gz);
+    },
+    wetness: (x: number, z: number) => {
+      const k = cell(x, z);
+      return k < 0 ? 0 : data[k * 4 + 3] / 255;
     },
     height: (x: number, z: number) => {
       const k = cell(x, z);

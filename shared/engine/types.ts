@@ -109,7 +109,8 @@ export type SideBlur = { from: number; to: number; amount: number; left?: { from
 // `onLow` keeps the blur on the low tier too, for a day whose look depends on it (it is otherwise left off there).
 // `blurScale`: the bokeh blurs drawn at this fraction of the canvas instead of half (0.25: a quarter), for a wide blur
 // that would otherwise thrash the cache; the blur's size on screen stays the same. Unset, three's own half resolution.
-export type DepthOfField = { range: number; air?: number; airRate?: number; airBehindFocus?: number; sharpSky?: boolean; depth?: (viewZ: Node) => Node; onLow?: boolean; blurScale?: number };
+// Omit range for distance haze alone, without the blur pass.
+export type DepthOfField = { range?: number; air?: number; airRate?: number; airBehindFocus?: number; sharpSky?: boolean; depth?: (viewZ: Node) => Node; onLow?: boolean; blurScale?: number };
 
 // Keeps the camera near where it starts: `turn` degrees of orbit each way, and `move` units of travel each way for the point
 // it looks at and for its distance from that point. Either can instead give each way its own amount. Travel is measured
@@ -140,7 +141,7 @@ export type DayDefinition = {
   // Auto will not go below this. For a day whose whole point is lost on a lower tier.
   autoFloor?: QualityTier;
   // The most pixels per CSS pixel the day draws at, for scenes too heavy to shade at a retina screen's full density.
-  maxDpr?: number;
+  maxDpr?: number | Record<QualityTier, number>;
   // Auto starts no higher than this, on a day so heavy that stepping down later would stall it with a rebuild.
   autoStart?: QualityTier;
   // Passes a scene has no use for, so it need not pay for them. Both default to on.
@@ -152,7 +153,7 @@ export type DayDefinition = {
   // veil: a layer (VEIL_LAYER) over the frame that hides what is behind it by its alpha, as fog does. Off by default.
   // veilScale: the veil's resolution as a fraction of the screen's (0.5 unless set). veilBare: the veil drawn on a clear
   // buffer without the scene's background, so only what is on its layer hides the frame (portals, panes).
-  passes?: { bounce?: boolean; halfBounce?: boolean; haze?: boolean; overlay?: boolean; veil?: boolean; veilScale?: number; veilBare?: boolean; depthOfField?: DepthOfField; sideBlur?: SideBlur; chromatic?: number; rush?: boolean | "lens"; toneMapping?: "none"; temporal?: false; occlusion?: false };
+  passes?: { bounce?: boolean; halfBounce?: boolean; haze?: boolean; overlay?: boolean; overlayScale?: number; veil?: boolean; veilScale?: number; veilBare?: boolean; depthOfField?: DepthOfField; sideBlur?: SideBlur; chromatic?: number; rush?: boolean | "lens"; toneMapping?: "none"; temporal?: false; occlusion?: false };
   settings?: SettingsSchema;
   hint?: string;
   // In place of the default controls line after the hint on desktop ("Drag to orbit, WASD to fly, scroll to zoom."),

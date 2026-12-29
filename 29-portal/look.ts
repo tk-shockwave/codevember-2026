@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
 import * as THREE from "three/webgpu";
 import {
   abs,
@@ -10,6 +11,7 @@ import {
   floor,
   Fn,
   fract,
+  fwidth,
   If,
   length,
   max,
@@ -36,9 +38,9 @@ import {
   positionView
 } from "three/tsl";
 import { airAmount, airTint } from "../shared/engine/Post";
-import { BLOB_SPAN, BLOBS, HALF, MAX_PORTALS, REACH, RIM, type Portal } from "./portal";
+import { BLOB_SPAN, BLOBS, HALF, LIMIT, MAX_PORTALS, REACH, RIM, type Portal } from "./portal";
 
-// How the portals look: five edges, each a different way for the hole in the world to end. All are in one shader, picked
+// How the portals look: eight edges, each a different way for the hole in the world to end. All are in one shader, picked
 // by a uniform, so switching compiles nothing. `index` is the shader's (and the sparks') number for it; the gaps are edges
 // that were cut.
 
@@ -47,6 +49,9 @@ export const EDGES = [
   { value: "plasma", label: "Plasma", index: 1, a: ["#0d8cff", "#d0f6ff"], b: ["#ff1f8c", "#ffd0ec"] },
   { value: "pixels", label: "Pixels", index: 3, a: ["#4dff66", "#1a99ff"], b: ["#d94dff", "#ff4d66"] },
   { value: "mercury", label: "Mercury", index: 4, a: ["#8cbfff", "#e6f2ff"], b: ["#ffbf59", "#fff0b3"] },
+  { value: "aurora", label: "Aurora", index: 6, a: ["#00cf97", "#c3ffea"], b: ["#9958ff", "#ffb3f6"] },
+  { value: "dial", label: "Dial", index: 7, a: ["#ff990f", "#fff1b3"], b: ["#00a6bd", "#c5ffff"] },
+  { value: "sonar", label: "Sonar", index: 8, a: ["#135eff", "#71fcff"], b: ["#ff265a", "#ffdda3"] },
   { value: "singularity", label: "Singularity", index: 5, a: ["#ff7a1a", "#fff0d0"], b: ["#3a6bff", "#e0ecff"] }
 ] as const;
 
@@ -58,7 +63,7 @@ export const edgeIndex = uniform(0);
 export const clock = uniform(0);
 // How strongly the braided thread and inner lip shared by every edge show, set per edge.
 export const braid = uniform(1);
-export const BRAID = [1, 0.8, 0.55, 0, 0.6, 0.7, 0.9, 0.6];
+export const BRAID = [1, 0.8, 0.55, 0, 0.6, 0.7, 0.22, 0, 0.35];
 
 // Every portal's rim, one row each, written every frame.
 export function makeRimTexture() {
@@ -84,6 +89,7 @@ export function portalUniforms() {
   return {
     scale: uniform(1),
     linked: uniform(0),
+    fitted: uniform(0),
     energy: uniform(1),
     deep: uniform(new THREE.Color()),
     hot: uniform(new THREE.Color()),
@@ -101,7 +107,7 @@ export function portalUniforms() {
   };
 }
 
-export function writeBlobs(u: PortalUniforms, p: Portal) {
+export function writeBlobs(u: Pick<PortalUniforms, "blobs">, p: Portal) {
   for (let i = 0; i < BLOBS; i++) u.blobs.array[i].set(p.blobs[i * 3], p.blobs[i * 3 + 1], p.blobs[i * 3 + 2], 0);
 }
 
@@ -121,7 +127,7 @@ const palette = (h: any) =>
 
 // Distance out from a portal's outline at qq (oval units), metres-ish: the merged metaballs' 1/√(Σ r²/d²) over the jelly
 // ring's radius there.
-function outlineDistance(qq: any, blobs: any, rim: any, size: any) {
+export function outlineDistance(qq: any, blobs: any, rim: any, size: any, fitted: any = float(1)) {
   const m = qq.mul(vec2(HALF.x, HALF.y)) as any;
   let f: any = float(0);
   for (let k = 0; k < BLOBS; k++) {
@@ -129,7 +135,13 @@ function outlineDistance(qq: any, blobs: any, rim: any, size: any) {
     const d = m.sub(b.xy) as any;
     f = f.add(b.z.mul(b.z).div(dot(d, d).add(4e-4)));
   }
-  return float(1).div(sqrt(f)).div(rim).sub(1).mul(BLOB_SPAN).mul(size) as any;
+  const field = float(1).div(sqrt(f)).div(rim) as any;
+  // Ease the outermost lobes back into the reserved space before they
+  // reach the masonry. The hand and flight animations remain unrestricted.
+  const edge = length(m.div(vec2(LIMIT.x, LIMIT.y))).sub(1).mul(2).add(1) as any;
+  const blend = float(0.1).sub(abs(field.sub(edge))).max(0) as any;
+  const bounded = max(field, edge).add(blend.mul(blend).mul(2.5)) as any;
+  return mix(field, bounded, fitted).sub(1).mul(BLOB_SPAN).mul(size) as any;
 }
 
 // The portal's surface: what is beyond it (another portal's view, or a slow vortex while it leads nowhere) inside the
@@ -159,8 +171,13 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
       // Edges grow with the portal, but more slowly than it does, so a small one isn't all edge and a big one stays bold.
       const size = sqrt(u.scale.max(0.02)) as any;
       // Distance out from the outline (metres, roughly): the merged metaballs' 1/√(Σ r²/d²) over the jelly ring there.
-      const dmAt = (qq: any) => outlineDistance(qq, u.blobs, rimAt(qq), size);
+      const dmAt = (qq: any) => outlineDistance(qq, u.blobs, rimAt(qq), size, u.fitted);
       const dm = dmAt(q).toVar() as any;
+      // Derivatives before divergent style branches. Resolve fine details
+      // against the pixel footprint, including in smaller recursive views.
+      const pixel = fwidth(dm).clamp(0.001, 0.055).toVar() as any;
+      // Keep derivatives uniform, then reject hidden pixels before the noise and lens reads.
+      if (sceneZ) If((sceneZ as any).greaterThan((positionView as any).z.add(0.03)), () => Discard());
       const p = q.mul(vec2(HALF.x, HALF.y)).mul(size).toVar() as any;
       const dir = normalize(p.add(vec2(1e-5, 0))).toVar() as any;
       const t = clock as any;
@@ -185,7 +202,10 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
       });
       const beyond = (offset: any) => {
         if (!view) return swirl;
-        const at = screenUV.add(offset) as any;
+        // A short roll of the glass at the inner lip, fading to undistorted
+        // screen coordinates across the opening. Reuse the existing view read.
+        const bend = exp(abs(dm.add(0.032)).mul(-24)).mul(0.009).mul(u.linked) as any;
+        const at = screenUV.add(offset).add(dir.mul(vec2(1, -1)).mul(bend)).clamp(0.001, 0.999) as any;
         const read = texture(view.texture, at).level(float(0)) as any;
         const depthRead = texture(view.depthTexture!, at).level(float(0)) as any;
         reads.push(read);
@@ -213,7 +233,8 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
         const n = fbm(vec3(flow, t.mul(0.15)), 3, 2, 0.5, 1) as any;
         const fray = mx_noise_float(vec3(p.mul(9).sub(dir.mul(t.mul(0.8))), t.mul(0.5))) as any;
         const e = dm.add(n.mul(0.03)).add(fray.mul(0.01)) as any;
-        const inside = float(1).sub(smoothstep(-0.003, 0.003, e)) as any;
+        const aa = pixel.mul(0.6).max(0.003) as any;
+        const inside = float(1).sub(smoothstep(aa.negate(), aa, e)) as any;
         const lick = fbm(vec3(vec2(cos(theta), sin(theta)).mul(3.0), rho.mul(3.2).sub(t.mul(1.3))), 3, 2, 0.5, 1)
           .mul(0.5)
           .add(0.5) as any;
@@ -232,8 +253,8 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
           .mul(0.5)
           .mul(energy) as any;
         const charred = smoothstep(-0.07, -0.004, e).mul(inside) as any;
-        const fire = mix(deep, hot, glow.add(core).clamp(0, 1)) as any;
-        const light = fire.mul(glow.mul(3.5).add(core.mul(5)).add(halo).add(flame.mul(2.2))).add(mix(deep, hot, crust.mul(0.4)).mul(crust.mul(2.2).mul(energy))) as any;
+        const fire = mix(deep, hot, glow.mul(0.35).add(core.mul(0.65)).clamp(0, 1)) as any;
+        const light = fire.mul(glow.mul(2.1).add(core.mul(4.5)).add(halo).add(flame.mul(2.2))).add(mix(deep, hot, crust.mul(0.4)).mul(crust.mul(2.2).mul(energy))) as any;
         const sparks = pow(fray.mul(0.5).add(0.5), float(8))
           .mul(smoothstep(0.0, 0.04, e))
           .mul(float(1).sub(smoothstep(0.06, 0.5, e)))
@@ -361,7 +382,7 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
           const seen = beyond(bend).mul(inner) as any;
           out.assign(vec4((mix(seen, lip, tube) as any).add(deep.mul(glow)), max(inner, tube)));
         })
-        .Else(() => {
+        .ElseIf(style.lessThan(5.5), () => {
           // Singularity: a black hole's shadow round the portal, a hot accretion ring spirals into the
           // rim, brighter on the side swinging toward you, and a black horizon rings the view inside.
           const band = float(1)
@@ -382,6 +403,36 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
           // A shadow round the hole, where the disc swallows the light behind it.
           const shadow = band.mul(fade).mul(0.35) as any;
           out.assign(vec4(seen.mul(inside).add(light), max(inside, shadow)));
+        })
+        .Else(() => {
+          const inside = float(1).sub(smoothstep(-0.004, 0.004, dm)) as any;
+          const d = dm.max(0) as any;
+          const lip = exp(abs(dm).mul(-52)) as any;
+          const band = float(1).sub(smoothstep(0.12, 0.51, d)) as any;
+          const glow = vec3(0).toVar() as any;
+          If(style.lessThan(6.5), () => {
+            // Folded curtains with fine vertical rays drifting along their crests.
+            const fold = sin(theta.mul(5).sub(t).add(sin(theta.mul(9).add(t)))).mul(0.5).add(0.5) as any;
+            const rays = sin(theta.mul(97).add(fold.mul(15)).add(d.mul(6))).mul(0.24).add(0.76) as any;
+            const veil = exp(d.mul(fold.mul(-12).add(16)).negate()).mul(rays) as any;
+            glow.assign(mix(deep, hot, fold.mul(0.55)).mul(veil.mul(2.4)));
+          }).ElseIf(style.lessThan(7.5), () => {
+            // Counter-rotating brass graduations and a sweeping second hand.
+            const turns = theta.div(TAU) as any;
+            const ticks = (count: number, rate: number, width: number) =>
+              float(1).sub(smoothstep(width, width + 0.05, abs(fract(turns.mul(count).add(t.mul(rate))).sub(0.5)))) as any;
+            const minor = ticks(72, 0.6, 0.08).mul(float(1).sub(smoothstep(0.11, 0.13, d))) as any;
+            const major = ticks(12, -0.22, 0.04).mul(float(1).sub(smoothstep(0.24, 0.26, d))) as any;
+            const sweep = pow(cos(theta.sub(t.mul(1.5))).max(0), float(32)) as any;
+            glow.assign(deep.mul(minor.add(major).mul(1.8)).add(hot.mul(sweep.mul(band))));
+          }).Else(() => {
+            // A train of concentric pulses, with a brighter return at each crest.
+            const phase = fract(d.mul(6).sub(t.mul(1.2))) as any;
+            const wave = exp(abs(phase.sub(0.5)).mul(-17)) as any;
+            glow.assign(mix(deep, hot, wave).mul(wave.mul(2.6).add(0.12)));
+          });
+          const light = glow.mul(band).mul(float(1).sub(inside)).add(hot.mul(lip.mul(2))) as any;
+          out.assign(vec4(beyond(vec2(0)).mul(inside).add(light.mul(energy)), max(inside, band.mul(0.22))));
         });
 
       // Shared by every edge: two bright threads braiding round the outline with beads of light running along them, and a
@@ -394,7 +445,9 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
           .add(sin(theta.mul(2).add(t.mul(0.6))).mul(1.5))
       ).mul(0.02) as any;
       const offB = sin(theta.mul(7).add(t.mul(2.3)).add(1.3)).mul(0.016) as any;
-      const thread = exp(abs(dm.sub(offA)).mul(-1 / 0.003)).add(exp(abs(dm.add(offB)).mul(-1 / 0.003))) as any;
+      const width = pixel.mul(0.46).max(0.004) as any;
+      const line = (d: any) => exp(abs(d).negate().div(width)).mul(float(0.004).div(width)) as any;
+      const thread = line(dm.sub(offA)).add(line(dm.add(offB))) as any;
       const bead = pow(
         sin(theta.mul(3).sub(t.mul(2.6)))
           .mul(0.5)
@@ -415,13 +468,24 @@ export function portalMaterial(row: number, u: PortalUniforms, rimTex: THREE.Tex
         .mul(energy) as any;
       out.assign(vec4(out.rgb.mul(float(1).sub(lipShade)).add(threadLight), out.a.add(thread.mul(0.3).mul(b)).min(1)));
 
+      // Loops of light peel off the outer rim and reconnect as they orbit.
+      // Use integer angular harmonics so both sides of the atan seam agree.
+      const sweep = theta.mul(3).sub(t.mul(2.1)).add(offB.mul(24)) as any;
+      const crest = sin(sweep).mul(0.5).add(0.5) as any;
+      const lift = crest.mul(crest).mul(0.16).add(0.057).add(offA) as any;
+      const gap = dm.sub(lift) as any;
+      const arc = line(gap).mul(2.3).add(exp(abs(gap).mul(-38)).mul(0.58)) as any;
+      const pulse = pow(cos(sweep.sub(1.3)).max(0), float(12)) as any;
+      const strands = mix(deep, hot, pulse)
+        .mul(arc.mul(crest).mul(b).mul(energy).mul(pulse.mul(2.5).add(1))) as any;
+      out.rgb.addAssign(strands);
+
       // Nothing reaches the quad's own edge.
       const fade = float(1).sub(smoothstep(REACH * 0.82, REACH * 0.98, rho)) as any;
       const final = out.mul(fade).toVar() as any;
       // Where it draws (next to) nothing, it writes nothing: the scene pass's normal and motion outputs aren't blended,
       // so even a clear fragment would overwrite them and occlusion would darken the whole quad.
       If(final.a.max(final.r).max(final.g).max(final.b).lessThan(0.004), () => Discard());
-      if (sceneZ) If((sceneZ as any).greaterThan((positionView as any).z.add(0.03)), () => Discard());
       return final;
     })();
   material.colorNode = make(null);
@@ -450,7 +514,7 @@ function seeThrough(material: THREE.NodeMaterial) {
 // Where a carried portal would land, so a shot can be lined up: its own living outline (the same metaballs and jelly rim
 // as the one in hand, so it wobbles as that does), traced in glowing dashes that run round it, with a soft glow either
 // side. Bright enough for bloom to catch.
-export const GHOST_REACH = 2.6;
+export const GHOST_REACH = 3;
 export function ghostUniforms() {
   return {
     colour: uniform(new THREE.Color()),

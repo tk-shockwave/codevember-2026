@@ -4,8 +4,7 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import * as THREE from "three/webgpu";
 import { cameraTaken } from "../shared/engine/controls";
-import { useMusic } from "../shared/engine/sound";
-import { focusDistance, lensShade, lensSplit, rushAmount } from "../shared/engine/Post";
+import { lensShade, lensSplit, rushAmount } from "../shared/engine/Post";
 import { dismissPrompt } from "../shared/engine/prompt";
 import { useQuality } from "../shared/engine/quality";
 import { useSetting, useSettingAction } from "../shared/engine/settings";
@@ -13,10 +12,11 @@ import type { DayDefinition } from "../shared/engine/types";
 import { Motes, Sparks, sparkBursts, SunShafts } from "./fx";
 import { AIR, EDGES } from "./look";
 import { CARRY_SCALE, extent, HALF, isOpen, landing, local, partnerOf, poke, quatFrom, resetShape, shiver, SIZES, splat, through, within, type Portal } from "./portal";
-import { aim, partner, Portals, portals } from "./portals";
+import { aim, partner, Portals, portals, makeReflections } from "./portals";
 import { Rooms } from "./room";
 import { land, makeLoop, portalSound, step, warmSound } from "./sound";
 import { isTouch, stick, touchActions, TouchControls, touchState } from "./touch";
+import { splash } from "./water";
 import { raycast, room, ROOMS, setRoom, type RoomName } from "./world";
 
 // Rooms to throw portals round. Press Q and a portal comes alive in front of you, a blob of loose jelly that never stops
@@ -34,9 +34,8 @@ const JUMP = 6.6;
 const STEP = 0.36;
 // A new portal's size: big enough to walk through without ducking.
 const START_SIZE = 1.6;
-// The owner's track, looping under everything (29 Nov).
-const MUSIC = "/codevember/music/tech-glitch.mp3";
 const LOOK = 0.0042;
+const LEVEL_TIME = 0.56;
 // The view's height in degrees. On a phone held upright that would be a slot side to side, so it opens until it is about
 // 56 degrees across, up to 90 high.
 const FOV = 70;
@@ -65,10 +64,12 @@ const useHeld = () =>
 function Scene() {
   const { camera, gl } = useThree();
   // Counts are set by the tier the visit started on, so Auto stepping down never rebuilds them.
-  const startTier = useRef(useQuality().tier).current;
+  const { tier } = useQuality();
+  const startTier = useRef(tier).current;
+  const reflections = useMemo(makeReflections, []);
   const edgeName = useSetting<string>("edge");
   const roomName = useSetting<string>("room") as RoomName;
-  useMusic(MUSIC, 0.35);
+  const surface = useRef<((x: number, z: number) => number) | null>(null);
   const edge = EDGES.find((e) => e.value === edgeName)?.index ?? 0;
   const current = ROOMS.find((r) => r.name === roomName) ?? ROOMS[0];
 
@@ -78,8 +79,16 @@ function Scene() {
       vel: new THREE.Vector3(),
       yaw: 0,
       pitch: -0.04,
+      // Residual camera pose relative to the player's upright controls.
+      levelTime: 0,
+      tilt: new THREE.Quaternion(),
+      eyeOffset: new THREE.Vector3(),
       grounded: true,
-      stride: 0,
+      gait: 0.7,
+      strideScale: 1,
+      sway: 0,
+      dip: 0,
+      roll: 0,
       keys: new Set<string>(),
       press: null as null | { id: number; x: number; y: number; sx: number; sy: number; look: boolean; button: number },
       kick: 0,
@@ -122,8 +131,13 @@ function Scene() {
   }, []);
 
   // A new room: every portal shut, and you at its door.
-  useEffect(() => {
+  const restart = () => {
     setRoom(current.name);
+    state.grounded = true;
+    state.levelTime = state.kick = state.sprint = 0;
+    state.gait = 0.7;
+    state.strideScale = 1;
+    state.sway = state.dip = state.roll = 0;
     for (const p of portals) {
       p.state = "off";
       p.scale = 0;
@@ -135,9 +149,12 @@ function Scene() {
     state.vel.set(0, 0, 0);
     state.yaw = current.start.yaw;
     state.pitch = -0.04;
-  }, [current, state]);
+  };
+  useEffect(restart, [current, state]);
+  useSettingAction("restart", restart);
+  useSettingAction("reset", restart);
 
-  const eye = () => state.feet.clone().add(new THREE.Vector3(0, EYE, 0));
+  const eye = () => camera.position.clone();
   const forward = () => new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
   const carried = () => portals.find((p) => p.state === "carried") ?? null;
 
@@ -236,12 +253,8 @@ function Scene() {
       return;
     }
     p.goal = spot;
-    // Squeezed to fit a small face; its twin, if still in the air or in hand, matches it.
-    if (spot.size < p.sizeGoal) {
-      p.sizeGoal = spot.size;
-      const other = partner(p);
-      if (isOpen(other) && other.state !== "locked") other.sizeGoal = spot.size;
-    }
+    // Each shot keeps the size fitted to its own destination.
+    p.sizeGoal = spot.size;
     p.state = "flying";
     p.flightTime = 0;
     portalSound.throw(panOf(p), hit?.distance ?? 4);
@@ -249,7 +262,7 @@ function Scene() {
 
   const resize = (factor: number) => {
     const p = carried() ?? aimed();
-    if (!p) return;
+    if (!p || p.state === "flying") return;
     const next = Math.min(SIZES.max, Math.max(SIZES.min, p.sizeGoal * factor));
     if (next === p.sizeGoal) {
       shiver(p, 3);
@@ -267,7 +280,7 @@ function Scene() {
             .negate()
             .multiplyScalar(p.normal.y > 0 ? -1 : 1),
           next,
-          portals.filter((q) => q !== p && q !== partner(p))
+          portals.filter((q) => q !== p)
         );
       if (!spot || spot.size < next - 1e-4) {
         shiver(p, 4);
@@ -277,9 +290,6 @@ function Scene() {
       p.pos.copy(spot.pos);
     }
     p.sizeGoal = next;
-    // Twins stay the same size, so you fit through both.
-    const other = partner(p);
-    if (isOpen(other) && other.state !== "locked") other.sizeGoal = next;
     const now = performance.now();
     if (now - state.lastResize > 70) {
       portalSound.resize(next, panOf(p));
@@ -425,9 +435,9 @@ function Scene() {
       if (inPortal.z > 1.2 || inPortal.z < -0.6) continue;
       if (!overOpening(p, inPortal)) continue;
       if (p.box === box) return true;
-      // At a wall portal, nothing else at its mouth stops you either (the skirting along the wall's foot, a sill, a
-      // pilaster's edge), only what you stand on.
-      if (Math.abs(p.normal.y) < 0.5 && inPortal.z < 0.9 && b.max.y > state.feet.y + 0.02) return true;
+      // Let the player's feet clear skirting at a wall opening. Never ignore
+      // the supporting floor when a long frame moves the feet below it.
+      if (b.kind === "trim" && Math.abs(p.normal.y) < 0.5 && inPortal.z < 0.9 && b.max.y > state.feet.y + 0.02) return true;
     }
     return false;
   };
@@ -471,6 +481,8 @@ function Scene() {
       map: new THREE.Matrix4(),
       rigid: new THREE.Matrix4(),
       turn: new THREE.Matrix3(),
+      rotation: new THREE.Quaternion(),
+      offset: new THREE.Vector3(),
       euler: new THREE.Euler(0, 0, 0, "YXZ"),
       up: new THREE.Vector3(),
       right: new THREE.Vector3(),
@@ -482,7 +494,7 @@ function Scene() {
   useFrame((_, raw) => {
     const dt = Math.min(raw, 1 / 20);
     const k = state.keys;
-    const run = k.has("ShiftLeft") || k.has("ShiftRight");
+    const running = k.has("ShiftLeft") || k.has("ShiftRight");
     const ahead = Math.max(-1, Math.min(1, (k.has("KeyW") ? 1 : 0) - (k.has("KeyS") ? 1 : 0) + stick.y));
     const side = Math.max(-1, Math.min(1, (k.has("KeyD") ? 1 : 0) - (k.has("KeyA") ? 1 : 0) + stick.x));
     if (k.has("ArrowLeft")) state.yaw += dt * 2;
@@ -491,7 +503,7 @@ function Scene() {
     const cos = Math.cos(state.yaw);
     const wish = new THREE.Vector3(-sin * ahead + cos * side, 0, -cos * ahead - sin * side);
     if (wish.lengthSq() > 1) wish.normalize();
-    wish.multiplyScalar(run ? RUN : WALK);
+    wish.multiplyScalar(running ? RUN : WALK);
     // Full grip on the ground; in the air, only a little, so a fling out of a portal carries.
     const grip = state.grounded ? 1 - Math.exp(-dt * 14) : 1 - Math.exp(-dt * (wish.lengthSq() > 0 ? 1.2 : 0.05));
     state.vel.x += (wish.x - state.vel.x) * grip;
@@ -522,17 +534,57 @@ function Scene() {
     moveAxis(0, state.vel.x * dt);
     moveAxis(2, state.vel.z * dt);
     moveAxis(1, state.vel.y * dt);
-    if (state.grounded && !wasGrounded && falling > 4) land(Math.min(1.5, falling / 9));
-    if (state.grounded) {
-      state.stride += Math.hypot(state.vel.x, state.vel.z) * dt;
-      if (state.stride > (run ? 0.95 : 0.72)) {
-        state.stride = 0;
-        step(run ? 1.2 : 0.9);
-      }
+    // One continuous left/right cycle for the camera and shoes. Count only
+    // ground actually covered, after collision and before any portal jump.
+    const travelled = Math.hypot(state.feet.x - tmp.before.x, state.feet.z - tmp.before.z);
+    const speed = dt > 0 && state.grounded && wasGrounded && wish.lengthSq() > 0 ? travelled / dt : 0;
+    const pace = THREE.MathUtils.smoothstep(speed, WALK, RUN);
+    const weight = THREE.MathUtils.smoothstep(speed, 0.15, WALK);
+    const previous = state.gait;
+    if (speed > 0.15) state.gait += travelled / ((2.05 + 0.1 * pace) * state.strideScale);
+    const contact = Math.floor(state.gait) !== Math.floor(previous);
+    // Slightly uneven strides keep the footfalls and camera on the same beat.
+    if (contact) state.strideScale = 0.965 + Math.random() * 0.07;
+    state.gait %= 2;
+    if (speed <= 0.15) state.gait = state.gait < 1 ? 0.7 : 1.7;
+    const landed = state.grounded && !wasGrounded && falling > 4;
+    if (landed || contact) {
+      const { x, y, z } = state.feet;
+      const basin = current.name === "night" && Math.abs(y - 0.4) < 0.01;
+      const wet = basin || (y < 0.05 && (surface.current?.(x, z) ?? 0) >= 0.32);
+      if (wet) splash(state.feet);
+      if (landed) land(Math.min(1.5, falling / 9), wet);
+      else step(state.gait < 1 ? 1 : -1, pace, weight, wet);
+    }
+    // Weight shifts onto the planted foot, then the head rises on push-off.
+    // Smooth the displacement itself so stopping and jumping ease to neutral.
+    const phase = state.gait * Math.PI;
+    const lean = Math.cos(phase - 0.36) * weight;
+    const follow = 1 - Math.exp(-dt * 26);
+    state.sway += (lean * (0.028 + pace * 0.015) - state.sway) * follow;
+    state.roll += (-lean * (0.006 + pace * 0.005) - state.roll) * follow;
+    state.dip += (-Math.cos(phase * 2 - 0.32) * weight * (0.016 + pace * 0.018) - state.dip) * follow;
+    if (weight === 0 && Math.abs(state.sway) + Math.abs(state.roll) + Math.abs(state.dip) < 0.0001) {
+      state.sway = state.dip = state.roll = 0;
     }
     if (state.feet.y < -8) {
+      state.levelTime = 0;
       state.feet.set(...room.current.start.feet);
       state.vel.set(0, 0, 0);
+    }
+
+    // Apply input even while levelling. A second crossing carries the current
+    // partial turn through the next pair instead of resetting the horizon.
+    tmp.euler.set(state.pitch, state.yaw, state.roll);
+    camera.quaternion.setFromEuler(tmp.euler);
+    camera.position.copy(state.feet).y += EYE + state.dip;
+    camera.position.x += cos * state.sway;
+    camera.position.z -= sin * state.sway;
+    if (state.levelTime > 0) {
+      state.levelTime = Math.max(0, state.levelTime - dt);
+      const amount = THREE.MathUtils.smoothstep(state.levelTime, 0, LEVEL_TIME);
+      camera.quaternion.multiply(tmp.rotation.identity().slerp(state.tilt, amount));
+      camera.position.addScaledVector(state.eyeOffset, amount);
     }
 
     // Through a portal: the body's middle crossed its face over the opening (leniently, so walking, running, jumping or
@@ -555,13 +607,38 @@ function Scene() {
       state.vel.applyMatrix3(tmp.turn);
       const out = state.vel.dot(other.normal);
       if (out < 2.2) state.vel.addScaledVector(other.normal, 2.2 - out);
-      const look = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).applyMatrix3(tmp.turn).normalize();
-      state.yaw = Math.atan2(-look.x, -look.z);
-      state.pitch = Math.max(-1.5, Math.min(1.5, Math.asin(Math.max(-1, Math.min(1, look.y)))));
+      // Match the linked camera exactly at the seam, including roll. Keep
+      // the eye on the room side if the body's centre crossed before the head.
+      camera.quaternion.premultiply(tmp.rotation.setFromRotationMatrix(tmp.rigid));
+      camera.position.applyMatrix4(tmp.map);
+      const clearance = tmp.offset.subVectors(camera.position, other.pos).dot(other.normal);
+      if (clearance < 0.08) camera.position.addScaledVector(other.normal, 0.08 - clearance);
+
+      const look = tmp.toCam.set(0, 0, -1).applyQuaternion(camera.quaternion);
+      const verticalExit = Math.abs(other.normal.y) > 0.5;
+      const changingPlane = verticalExit !== (Math.abs(p.normal.y) > 0.5);
+      // When looking nearly straight up or down, the projected forward vector
+      // can flip 180 degrees. The screen's right axis still has a stable heading.
+      if (changingPlane && !verticalExit && Math.abs(look.y) > 0.8) {
+        state.yaw = Math.atan2(-other.normal.x, -other.normal.z);
+      } else if (Math.abs(look.y) > 0.8) {
+        tmp.right.set(1, 0, 0).applyQuaternion(camera.quaternion);
+        state.yaw = Math.atan2(-tmp.right.z, tmp.right.x);
+      } else {
+        state.yaw = Math.atan2(-look.x, -look.z);
+      }
+      const pitch = Math.asin(THREE.MathUtils.clamp(look.y, -1, 1));
+      state.pitch = changingPlane ? THREE.MathUtils.clamp(pitch, -0.28, 0.18) : THREE.MathUtils.clamp(pitch, -1.5, 1.5);
       state.feet.copy(middleOut).y -= HEIGHT / 2;
       if (state.feet.y < room.current.inside.min.y && Math.abs(other.normal.y) < 0.5) state.feet.y = room.current.inside.min.y;
+      tmp.euler.set(state.pitch, state.yaw, 0);
+      state.tilt.setFromEuler(tmp.euler).invert().multiply(camera.quaternion).normalize();
+      state.eyeOffset.subVectors(camera.position, state.feet).y -= EYE;
+      // The mapped eye already contains this frame's stride.
+      state.sway = state.dip = state.roll = 0;
+      state.levelTime = LEVEL_TIME;
       state.grounded = false;
-      state.kick = 1;
+      state.kick = changingPlane ? 0.42 : 1;
       // The jelly shivers as you pass.
       poke(p, Math.atan2(at.y, at.x), 3);
       splat(other, 1.5);
@@ -569,11 +646,8 @@ function Scene() {
       break;
     }
 
-    tmp.euler.set(state.pitch, state.yaw, 0);
-    camera.quaternion.setFromEuler(tmp.euler);
-    camera.position.copy(state.feet).y += EYE;
     state.kick *= Math.exp(-dt * 2.2);
-    state.sprint += ((run && wish.lengthSq() > 0 && state.grounded ? 1 : 0) - state.sprint) * (1 - Math.exp(-dt * 4));
+    state.sprint += ((running && wish.lengthSq() > 0 && state.grounded ? 1 : 0) - state.sprint) * (1 - Math.exp(-dt * 4));
     // Through a portal: the view punches wide and the colours tear apart, then settle. Running: wider, the edges streak
     // and darken.
     const kick = state.kick;
@@ -600,8 +674,8 @@ function Scene() {
     held.set(inHand ? inHand.index : -1);
     if (state.touch) touchState.set(!!inHand, !inHand && !!aimed());
     aim.ghost = null;
-    const hit = raycast(camera.position, f);
     if (inHand) {
+      const hit = raycast(camera.position, f);
       const spot = hit
         ? landing(
             hit,
@@ -612,10 +686,6 @@ function Scene() {
         : null;
       if (spot) aim.ghost = { pos: spot.pos, quat: spot.quat, portal: inHand.index, size: spot.size };
     }
-    // Focus on what's in hand, else on what's looked at.
-    const want = inHand ? camera.position.distanceTo(inHand.pos) : (hit?.distance ?? 10);
-    focusDistance.value += (want - focusDistance.value) * (1 - Math.exp(-dt * 8));
-
     // A fired portal lands.
     for (const p of portals) {
       if (p.state !== "flying" || !p.goal) continue;
@@ -648,8 +718,8 @@ function Scene() {
       {/* Not in a Suspense of its own: the loader waits for the rooms, so they are there for the engine's precompile and
           for every warm-up (theirs, and the views through the portals). Arriving late, their shaders for the portal views
           were built the first time a pair linked (eleven pipelines, a second-long freeze). */}
-      <Rooms name={current.name} />
-      <Portals edge={edge} tier={startTier} />
+      <Rooms name={current.name} reflections={reflections} surface={surface} />
+      <Portals edge={edge} tier={tier} reflections={reflections} room={current} />
       <Sparks edge={edge} />
       <SunShafts room={current} />
       <Motes room={current} count={startTier === "low" ? 600 : 1600} />
@@ -663,6 +733,17 @@ function Overlay() {
     <div className="portal-ui">
       <style>{`
         .portal-ui { position: fixed; inset: 0; pointer-events: none; }
+        @media (max-width: 900px), (max-height: 600px) {
+          .cv-hud:has(.portal-ui) .cv-prompt { padding: 0; top: max(112px, 19%); bottom: auto; }
+          .cv-hud:has(.portal-ui) .cv-prompt i { display: none; }
+          .cv-hud:has(.portal-ui) .cv-hint-room { display: none; }
+          .cv-hud:has(.portal-ui) .cv-prompt p { font-size: clamp(21px, 4vw, 32px); }
+          .cv-hud:has(.portal-ui) .cv-prompt small { max-width: min(84vw, 440px); font-size: 13px; }
+        }
+        @media (max-height: 440px) {
+          .cv-hud:has(.portal-ui) .cv-prompt p, .cv-hud:has(.portal-ui) .cv-title { display: none; }
+          .cv-hud:has(.portal-ui) .cv-prompt small { max-width: 82vw; }
+        }
         .portal-ui .cross { position: absolute; left: 50%; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.8); box-shadow: 0 0 6px rgba(0,0,0,0.5); transition: transform 0.2s; }
         .portal-ui .cross.held { transform: scale(1.6); }
       `}</style>
@@ -686,20 +767,22 @@ const day: DayDefinition = {
     grain: 0.022,
     haze: 0
   },
-  // Every view through a portal is the room drawn again: a touch screen draws at 1.25.
-  maxDpr: isTouch() ? 1.25 : 1.5,
+  // Keep High sharp. Auto can shed full-screen work as well as recursion.
+  maxDpr: { high: isTouch() ? 1.25 : 1.5, medium: 1.15, low: 0.9 },
   passes: {
     haze: false,
     rush: "lens",
     overlay: true,
+    overlayScale: 0.67,
     veil: true,
     veilScale: 1,
     veilBare: true,
     temporal: false,
     halfBounce: true,
-    depthOfField: { range: 2.0, air: AIR.amount, airRate: AIR.rate, sharpSky: true }
+    depthOfField: { air: AIR.amount, airRate: AIR.rate, sharpSky: true }
   },
   settings: {
+    restart: { type: "action", label: "Reset room" },
     new: { type: "action", label: isTouch() ? "New portal" : "New portal (Q)" },
     clear: { type: "action", label: isTouch() ? "Close them all" : "Close them all (C)" },
     room: { type: "choice", label: "Room", options: ROOMS.map((r) => ({ value: r.name, label: r.label })), value: "hall" },
@@ -707,45 +790,47 @@ const day: DayDefinition = {
   },
   // (The day is loaded in the browser, so the prompt can say which controls this screen has.)
   prompt: isTouch()
-    ? { title: "Throw down two portals to start", detail: "Tap Portal to call one up, drag the ring onto a wall and tap to throw · Portal again for its twin" }
-    : { title: "Throw down two portals to start", detail: "Press Q to call one up, then click a wall to throw it · Q again for its twin", high: true },
+    ? { title: "Throw two portals", detail: "Tap Portal, aim at a wall and tap to throw. Repeat on another wall, then walk through." }
+    : { title: "Throw two portals", detail: "Press Q and click a wall. Repeat on another wall, then walk through.", high: true },
   Overlay,
-  hint: isTouch()
-    ? "Portal calls one up and it hangs in front of you; drag to look round and it follows. Put the ring on a wall, the floor or the ceiling and tap anywhere to throw it there; Let go drops it. The next one is its twin; after that, a new pair, up to eight. − and + make the one in hand or looked at smaller or bigger, Peel takes a placed one back, Shut closes it. Walk through one and out of its twin, keeping your speed."
-    : "Q calls up a portal and it hangs in front of you; look round and it follows. Click a wall, the floor or the ceiling to throw it there, right click to let it go. The next one is its twin; after that, a new pair, up to eight. ↑ ↓ or scroll to make the one in hand or looked at bigger or smaller. E peels a placed one off, X shuts it, C shuts them all. Walk through one and out of its twin, keeping your speed.",
+  hint: "Place portals on walls, floors or ceilings. Each pair connects, and you keep your speed as you pass through.",
   hintControls: isTouch()
     ? "Drag to look · stick to walk · Portal to call one up · tap to throw · − + size · Peel · Shut"
     : "Drag to look · WASD to walk · Space to jump · Q new portal · click to throw · ↑ ↓ size · E peel · X shut",
-  notes: "Rooms to throw portals round. Call one up, a living blob of jelly that hangs in front of you as you look round, throw it at a wall, its twin at another, and walk through.",
+  notes: "Explore four rooms of stone, brick and ivy. Throw a pair of portals and walk, jump or fall through them.",
   overview: [
     {
       title: "Jelly",
       points: [
         "Six metaballs on loose springs merge into its outline, so moving a portal pulls lobes out of it that slosh back.",
         "Over that, a rim of 128 masses tied by tension carries a knock round as a wave; it never quite stops moving.",
-        "Carried, it hangs on a loose spring; thrown, it flies to the surface and splats flat, squeezed to fit the space there."
+        "The preview and the throw use the same clear patch of wall. The centre slides away from corners, and the moving rim stays inside the space reserved for it."
       ]
     },
     {
       title: "Through",
       points: [
         "Each linked portal in view shows its twin's side, drawn from a camera carried through, near plane bent onto the far face.",
-        "Portals seen through the nearest one show a view of their own, two levels deep; past that, only the swirl.",
-        "Going through turns your speed with the pair, so you can drop into a floor portal and fly out of a wall."
+        "Every visible linked portal has a live view. The closest views get more pixels, and the largest can show a second level of portals.",
+        "Going through turns your speed with the pair, so you can drop into a floor portal and fly out of a wall.",
+        "The camera carries its tilt through the opening, then eases back upright while you keep steering."
       ]
     },
     {
       title: "Edges",
       points: [
-        "Five edges in one shader, picked by a uniform so switching compiles nothing: ember, plasma, pixels, mercury, singularity.",
-        "Each is drawn along the metaball outline's distance field, with sparks on landing and the portals lighting the room."
+        "Eight edges in one shader, picked by a uniform so switching compiles nothing: ember, plasma, pixels, mercury, singularity, aurora, dial and sonar.",
+        "Fine filaments follow the moving outline. Their width tracks the screen pixel size, and the view bends at the inner lip."
       ]
     },
     {
       title: "Rooms",
       points: [
         "Four rooms of scanned stone, brick and wood, each merged into a handful of draws, with plants, pipes and grime built at load.",
-        "Puddles trace the reflected ray to the room's walls in the floor shader, so walls, sky and lamps show in them at no extra render."
+        "One mirrored camera serves all floor puddles. The raised pool has its own reflection plane. Both show the room and linked views from the reflected eye.",
+        "Reflections and linked cameras share simpler leaves, pipes and stone edges. Moving the camera refreshes the views immediately.",
+        "Footfalls, camera sway and the rise between steps follow one stride cycle. The puddle map adds a splash under wet shoes.",
+        "Ivy, ferns and grass switch between three levels of detail. Close leaves fold along their ribs and fern stems curve out from the crown."
       ]
     }
   ],

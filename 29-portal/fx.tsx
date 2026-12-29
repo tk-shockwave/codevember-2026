@@ -1,5 +1,6 @@
 "use client";
 
+/* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
 import { useFrame } from "@react-three/fiber";
 import { useEffect, useMemo } from "react";
 import * as THREE from "three/webgpu";
@@ -203,11 +204,10 @@ export function SunShafts({ room }: { room: Room }) {
 
 // Dust everywhere in a room, seen only where the sun catches it (and a few big soft discs near the lens). One set a
 // room, all built at load.
-function motesFor(room: Room, count: number, quad: THREE.BufferGeometry) {
+function motesFor(room: Room, quad: THREE.InstancedBufferGeometry) {
   const material = overlayMaterial();
-  const mesh = new THREE.InstancedMesh(quad, material, count);
-  const identity = new THREE.Matrix4();
-  for (let i = 0; i < count; i++) mesh.setMatrixAt(i, identity);
+  // aSeed already positions each mote in the shader. No instance matrices.
+  const mesh = new THREE.Mesh(quad, material);
   mesh.frustumCulled = false;
   mesh.layers.set(OVERLAY_LAYER);
   mesh.visible = false;
@@ -264,9 +264,15 @@ export function Motes({ count, room }: { count: number; room: Room }) {
     const random = lehmer(4127);
     const seeds = new Float32Array(count * 4);
     for (let i = 0; i < count; i++) seeds.set([random(), random(), random(), random()], i * 4);
-    const quad = new THREE.PlaneGeometry(1, 1);
+    const plane = new THREE.PlaneGeometry(1, 1);
+    const quad = new THREE.InstancedBufferGeometry();
+    quad.setIndex(plane.index);
+    quad.setAttribute("position", plane.attributes.position);
+    quad.setAttribute("uv", plane.attributes.uv);
+    quad.setAttribute("normal", plane.attributes.normal);
+    quad.instanceCount = count;
     quad.setAttribute("aSeed", new THREE.InstancedBufferAttribute(seeds, 4));
-    return { quad, sets: ROOMS.map((r) => motesFor(r, count, quad)) };
+    return { quad, sets: ROOMS.map((r) => motesFor(r, quad)) };
   }, [count]);
   useDispose(parts.quad, ...parts.sets.map((s) => s.material));
 
@@ -309,10 +315,12 @@ const THROW: { rate: number; out: number; off: number; life: number[]; lift: num
   { rate: 18, out: 0.4, off: 0.35, life: [0.8, 1.4], lift: -9.8, drag: 0.2, size: [0.008, 0.02], square: 0, burst: 90 },
   // Singularity: motes drawn in, spiralling.
   { rate: 50, out: -0.5, off: 0.05, life: [0.8, 1.6], lift: 0, drag: 0.4, size: [0.006, 0.014], square: 0, burst: 140, swirl: 2.2 },
-  // Storm: hot sparks spat out with the bolts.
-  { rate: 70, out: 3.2, off: 0.4, life: [0.15, 0.4], lift: -3, drag: 4, size: [0.004, 0.01], square: 0, burst: 300 },
-  // Frost: snow drifting off and down.
-  { rate: 45, out: 0.2, off: 0.15, life: [2, 3.5], lift: -0.4, drag: 1.4, size: [0.008, 0.018], square: 0, burst: 120 }
+  // Aurora: rising flecks caught in the curtains.
+  { rate: 44, out: 0.18, off: 0.08, life: [0.8, 1.6], lift: 0.8, drag: 1, size: [0.006, 0.015], square: 0, burst: 130, swirl: 0.35 },
+  // Dial: short-lived gold ticks orbit the rim.
+  { rate: 32, out: 0.08, off: 0.06, life: [0.25, 0.55], lift: 0, drag: 0.8, size: [0.009, 0.015], square: 1, burst: 96, swirl: 1.8 },
+  // Sonar: a radial spray with little drift.
+  { rate: 38, out: 1.1, off: 0.06, life: [0.3, 0.6], lift: 0, drag: 1.2, size: [0.006, 0.013], square: 0, burst: 175 }
 ];
 
 const MAX = 2400;
